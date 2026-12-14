@@ -3,7 +3,7 @@ set +x
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-SCRIPT_ID=TemporalFractions_build_v20261214T210000Z
+SCRIPT_ID=TemporalFractions_build_v20261214T230130Z
 PROJECT="$(cd "${1:?source directory required}" && pwd)"
 MODE="${2:-focused}"
 case "$MODE" in focused|full|skip|release) ;; *) echo "Invalid test mode" >&2; exit 2;; esac
@@ -86,7 +86,7 @@ for f in AndroidManifest.xml native/WavPackBridge_v20261104T222055Z.c native/cou
 done
 [[ -d "$PROJECT/res" && -d "$PROJECT/src" ]] || fail "Incomplete source tree"
 if [[ "$MODE" != release ]]; then
-    [[ -s "$PROJECT/tests/android/CountdownSelfTests_v20261214T210000Z.kt" && -s "$PROJECT/tests/android/AudioSelfTests_v20261214T210000Z.kt" && -s "$PROJECT/tests/android/AudioFixtures_v20261214T210000Z.kt" && -s "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" ]] || fail "Development self-test inputs missing"
+    [[ -s "$PROJECT/tests/android/CountdownSelfTests_v20261214T230130Z.kt" && -s "$PROJECT/tests/android/AudioSelfTests_v20261214T230130Z.kt" && -s "$PROJECT/tests/android/ServiceSelfTests_v20261214T230130Z.kt" && -s "$PROJECT/tests/android/AudioFixtures_v20261214T210000Z.kt" && -s "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" ]] || fail "Development self-test inputs missing"
 fi
 [[ "$(sed -n 's/.*<manifest .*package="\([^"]*\)".*/\1/p' "$PROJECT/AndroidManifest.xml")" == "$ID" ]] || fail "Unexpected manifest application ID"
 RUST_TARGET=aarch64-linux-android
@@ -161,16 +161,17 @@ if [[ "$MODE" == release ]]; then
     printf 'package %s\ninternal object DiagnosticsActions { val entries: List<Pair<String, (android.app.Activity) -> Unit>> = emptyList() }\n' "$ID" > "$WORK/DiagnosticsActions.kt"
     EXTRA_SOURCES+=("$WORK/DiagnosticsActions.kt")
 else
-    [[ -s "$PROJECT/tests/android/CountdownSelfTests_v20261214T210000Z.kt" ]] || fail "Development self-test sources missing"
-    EXTRA_SOURCES+=("$PROJECT/tests/android/CountdownSelfTests_v20261214T210000Z.kt" "$PROJECT/tests/android/AudioSelfTests_v20261214T210000Z.kt" "$PROJECT/tests/android/AudioFixtures_v20261214T210000Z.kt" "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt")
+    [[ -s "$PROJECT/tests/android/CountdownSelfTests_v20261214T230130Z.kt" ]] || fail "Development self-test sources missing"
+    EXTRA_SOURCES+=("$PROJECT/tests/android/CountdownSelfTests_v20261214T230130Z.kt" "$PROJECT/tests/android/AudioSelfTests_v20261214T230130Z.kt" "$PROJECT/tests/android/AudioFixtures_v20261214T210000Z.kt" "$PROJECT/tests/android/ServiceSelfTests_v20261214T230130Z.kt" "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt")
     APP_MANIFEST="$WORK/AndroidManifest.xml"
-    sed 's@</application>@<receiver android:name=".SelfTestAlarmReceiver" android:exported="false"/>\n</application>@' "$PROJECT/AndroidManifest.xml" > "$APP_MANIFEST"
+    sed 's@</application>@<receiver android:name=".SelfTestAlarmReceiver" android:exported="false"/>\n<receiver android:name=".SelfTestPlaybackAlarmReceiver" android:exported="false"/>\n<service android:name=".SelfTestPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" android:stopWithTask="true"/>\n</application>@' "$PROJECT/AndroidManifest.xml" > "$APP_MANIFEST"
     [[ "$(grep -Fc 'android:name=".SelfTestAlarmReceiver" android:exported="false"' "$APP_MANIFEST")" == 1 ]] || fail "Development receiver manifest insertion failed"
+    [[ "$(grep -Fc 'android:name=".SelfTestPlaybackAlarmReceiver" android:exported="false"' "$APP_MANIFEST")" == 1 && "$(grep -Fc 'android:name=".SelfTestPlaybackService" android:exported="false"' "$APP_MANIFEST")" == 1 ]] || fail "Development playback manifest insertion failed"
 fi
 strict_stage kotlin-app "${KOTLINC[@]}" -jvm-target 11 -no-reflect -classpath "$JAR:$WORK/classes" -include-runtime -d "$WORK/kotlin.jar" "$PROJECT/src/"*.kt "$WORK/BuildInfo.kt" "${EXTRA_SOURCES[@]}"
 if [[ "$MODE" == release ]]; then
     jar tf "$WORK/kotlin.jar" > "$WORK/kotlin-entries.txt"
-    if grep -Eq '/(CountdownSelfTests|SelfTestAlarmReceiver|FractionMathTest|LiveProbe|Fixture|TestResult|AudioSelfTests|AudioFixtures|AudioProbeSkipped)[^/]*[.]class$' "$WORK/kotlin-entries.txt"; then fail "Development test class present in release"; fi
+    if grep -Eq '/(CountdownSelfTests|SelfTestAlarmReceiver|FractionMathTest|LiveProbe|Fixture|TestResult|AudioSelfTests|AudioFixtures|AudioProbeSkipped|ServiceSelfTests|SelfTestPlayback|ServiceTestRegistry|ServiceProbeSkipped|ServiceRig)[^/]*[.]class$' "$WORK/kotlin-entries.txt"; then fail "Development test class present in release"; fi
 fi
 printf "Converting Java and Kotlin to DEX\n"
 strict_stage dex "${D8[@]}" --min-api 31 --lib "$JAR" --output "$WORK/dex" "$WORK/kotlin.jar" "$WORK/java.jar"

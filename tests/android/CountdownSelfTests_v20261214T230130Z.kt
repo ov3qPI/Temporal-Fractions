@@ -1,6 +1,7 @@
 package cc0.temporalfractions.a0he7vjet48
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Dialog
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -23,7 +24,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 // Development-only diagnostic actions. The release build supplies an empty registry.
 internal object DiagnosticsActions {
     val entries: List<Pair<String, (Activity) -> Unit>> =
-        listOf("RUN SELF-TESTS" to { activity: Activity -> CountdownSelfTests.show(activity) })
+        listOf(
+            "RUN SELF-TESTS" to { activity: Activity -> CountdownSelfTests.show(activity,false) },
+            "RUN SELF-TESTS + FOCUS" to { activity: Activity ->
+                AlertDialog.Builder(activity).setTitle("Include real audio-focus tests?")
+                    .setMessage("These additional silent tests request Android audio focus and may interrupt audio from other applications. Existing timers retain priority.")
+                    .setNegativeButton("Cancel",null)
+                    .setPositiveButton("Run tests"){_,_->CountdownSelfTests.show(activity,true)}
+                    .show()
+            }
+        )
 }
 
 private const val PROBE_ACTION = "cc0.temporalfractions.a0he7vjet48.SELF_TEST_FIRE"
@@ -398,7 +408,7 @@ private class LiveProbe(
 
 private object CountdownSelfTests {
     @Suppress("DEPRECATION")
-    fun show(activity: Activity) {
+    fun show(activity: Activity, focusOptIn: Boolean) {
         val context = activity.applicationContext
         val handler = Handler(Looper.getMainLooper())
         val started = Instant.now()
@@ -429,6 +439,7 @@ private object CountdownSelfTests {
             append("versionCode: ").append(info.longVersionCode).append('\n')
             append("Source revision: ").append(BuildInfo.SOURCE_REVISION).append('\n')
             append("Started UTC: ").append(started).append('\n')
+            append("Real audio-focus tests: ").append(if(focusOptIn)"opted in" else "not requested").append('\n')
             append("Status: ").append(if (pending) "RUNNING" else "COMPLETE").append('\n')
             append("PASS: ").append(results.count { it.status == "PASS" })
                 .append("   FAIL: ").append(results.count { it.status == "FAIL" })
@@ -480,8 +491,17 @@ private object CountdownSelfTests {
                         handler.post {
                             if (!canceled.get() && dialog.isShowing) {
                                 results.addAll(audio)
-                                pending = false
                                 refresh()
+                            }
+                        }
+                        if (!canceled.get()) {
+                            val serviceTests = runServiceTests(context, canceled, focusOptIn)
+                            handler.post {
+                                if (!canceled.get() && dialog.isShowing) {
+                                    results.addAll(serviceTests)
+                                    pending = false
+                                    refresh()
+                                }
                             }
                         }
                     }.start()

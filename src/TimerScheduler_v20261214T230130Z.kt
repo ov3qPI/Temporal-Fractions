@@ -190,7 +190,7 @@ internal class TimerController(private val environment: TimerEnvironment) {
 }
 
 object TimerScheduler {
-    const val SOURCE_ID = "TimerScheduler_v20261214T193500Z"
+    const val SOURCE_ID = "TimerScheduler_v20261214T230130Z"
     const val ACTION_FIRE = "cc0.temporalfractions.a0he7vjet48.FIRE"
 
     fun bootCount(c: Context): Int = try {
@@ -220,24 +220,38 @@ object TimerScheduler {
         controller(c).acceptAlarm(id, generation)
 }
 
+// The same acceptance-to-service handoff is used by the real receiver and a
+// separately registered receiver in development builds. Callers own the store
+// and receiver identity; no test alarm can enter the production database.
+internal fun dispatchTimerAlarm(
+    id: Long, generation: Long,
+    accept: (Long, Long) -> TimerRun?,
+    launch: (TimerRun) -> Unit,
+    launchFailed: (TimerRun, Exception) -> Unit,
+    log: (String) -> Unit
+) {
+    val run = try { accept(id, generation) } catch (ex: Exception) {
+        log("Timer $id callback rejected: ${ex.javaClass.simpleName}: ${ex.message}")
+        null
+    } ?: return
+    log("Timer alarm accepted: run=${run.id}, name=${run.name}, file=${run.file}")
+    try { launch(run) } catch (ex: Exception) {
+        launchFailed(run, ex)
+        log("Foreground playback service launch failed: ${ex.javaClass.simpleName}: ${ex.message}")
+    }
+}
+
 class TimerAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
         if (i.action != TimerScheduler.ACTION_FIRE) return
-        val id = i.getLongExtra("run", -1)
-        val generation = i.getLongExtra("generation", -1)
-        val run = try { TimerScheduler.acceptAlarm(c, id, generation) } catch (ex: Exception) {
-            AudioDiagnostics.event(c, "Timer $id callback rejected: ${ex.javaClass.simpleName}: ${ex.message}")
-            null
-        } ?: return
-        AudioDiagnostics.event(c, "Timer alarm accepted: run=${run.id}, name=${run.name}, file=${run.file}")
-        val service = Intent(c, PlaybackService::class.java).setAction("ALARM").putExtra("run", run.id)
-        try {
-            c.startForegroundService(service)
-        } catch (ex: Exception) {
-            TimerStore(c).use { it.updateRun(run.id, "blocked", "Playback service could not start: ${ex.message}") }
-            AudioDiagnostics.event(c, "Foreground playback service launch failed: ${ex.javaClass.simpleName}: ${ex.message}")
-            Log.e("TemporalFractions", "Foreground start failed", ex)
-        }
+        dispatchTimerAlarm(i.getLongExtra("run", -1), i.getLongExtra("generation", -1),
+            { id, generation -> TimerScheduler.acceptAlarm(c, id, generation) },
+            { run -> c.startForegroundService(Intent(c, PlaybackService::class.java).setAction("ALARM").putExtra("run", run.id)) },
+            { run, ex ->
+                TimerStore(c).use { it.updateRun(run.id, "blocked", "Playback service could not start: ${ex.message}") }
+                Log.e("TemporalFractions", "Foreground start failed", ex)
+            },
+            { AudioDiagnostics.event(c, it) })
     }
 }
 

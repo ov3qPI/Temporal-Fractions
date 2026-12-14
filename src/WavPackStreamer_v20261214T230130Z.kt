@@ -9,14 +9,17 @@ import android.os.SystemClock
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 class WavPackStreamer(private val context:Context,private val uri:String,private val restricted:Boolean,private val started:(AudioTrack)->Unit,private val finished:(String)->Unit,private val log:(String)->Unit={AudioDiagnostics.event(context,it)}){
-companion object {const val SOURCE_ID="WavPackStreamer_v20261214T210000Z"}
+companion object {const val SOURCE_ID="WavPackStreamer_v20261214T230130Z"}
 private val stopping=AtomicBoolean(false)
 private val authorized=AtomicBoolean(!restricted)
 fun authorize(){authorized.set(true)}
 @Volatile var track:AudioTrack?=null
 @Volatile private var worker:Thread?=null
+@Volatile private var cleanupOk=false
+internal fun workerAlive():Boolean=worker?.isAlive==true
+internal fun stopAndAwait(timeoutMs:Long):Boolean{stop();val t=worker?:return true;if(t!==Thread.currentThread())try{t.join(timeoutMs)}catch(_:InterruptedException){Thread.currentThread().interrupt();return false};return !t.isAlive&&cleanupOk}
 fun start(){worker=Thread({stream()},"temporal-wavpack-stream").also{it.start()}}
-fun stop(){stopping.set(true);worker?.interrupt();try{track?.setVolume(0f);track?.pause();track?.flush()}catch(_:Exception){}}
+fun stop(){stopping.set(true);worker?.interrupt();val a=track;try{a?.setVolume(0f)}catch(_:Exception){};try{a?.pause()}catch(_:Exception){};try{a?.flush()}catch(_:Exception){}}
 private fun stream(){var outcome="Completed";var handle=0L;var output:AudioTrack?=null;var wake:PowerManager.WakeLock?=null
 try {
 if(stopping.get()){outcome="Stopped";return}
@@ -77,11 +80,15 @@ SystemClock.sleep(40)
 }?:throw IOException("WavPack file cannot be opened")
 if(stopping.get())outcome="Stopped"
 }catch(ex:Exception){outcome=if(stopping.get())"Stopped" else "Playback error: ${ex.message}"}catch(ex:LinkageError){outcome="Native WavPack error: ${ex.message}"}finally{
+var clean=true
+try{output?.pause();output?.flush()}catch(_:Exception){}
+try{output?.release()}catch(ex:Exception){clean=false;log("AudioTrack release failed: ${ex.message}")}
 track=null
-try{output?.pause();output?.flush();output?.release()}catch(_:Exception){}
-if(handle!=0L)try{WavPackNative.nativeClose(handle)}catch(_:Throwable){}
-if(wake?.isHeld==true)wake.release()
-finished(outcome)
+if(handle!=0L)try{WavPackNative.nativeClose(handle)}catch(ex:Exception){clean=false;log("Decoder close failed: ${ex.message}")}catch(ex:LinkageError){clean=false;log("Decoder close failed: ${ex.message}")}
+try{if(wake?.isHeld==true)wake.release();if(wake?.isHeld==true)clean=false}catch(ex:Exception){clean=false;log("Wake lock release failed: ${ex.message}")}
+cleanupOk=clean
+log("WavPack cleanup: track released, decoder closed, wake lock released; success=$clean")
+finished(if(clean)outcome else "Playback error: WavPack resource cleanup failed")
 }
 }
 }

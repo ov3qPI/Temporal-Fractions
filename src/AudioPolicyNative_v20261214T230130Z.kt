@@ -8,4 +8,7 @@ internal object AudioPolicyNative {
     external fun focusInterrupt(change: Int): Boolean
     external fun routeStep(verified: Boolean, seeking: Boolean, eligible: Boolean, timedOut: Boolean): Int
     external fun drainFrames(primerSamples: Long, contentSamples: Long, channels: Int): Long
+    external fun mayTakePlayback(isolated: Boolean, occupied: Boolean, ownerIsolated: Boolean): Boolean
+    external fun terminalState(completed: Boolean, stopped: Boolean, blocked: Boolean, failed: Boolean): Int
+    external fun sameSession(instanceHi: Long, instanceLo: Long, otherHi: Long, otherLo: Long, generation: Long, otherGeneration: Long, active: Boolean): Boolean
 }

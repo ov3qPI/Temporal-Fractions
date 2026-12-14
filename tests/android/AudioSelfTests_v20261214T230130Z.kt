@@ -60,8 +60,9 @@ private fun verifyDecode(f:File,rate:Int,channels:Int,bits:Int,frames:Int,expect
     }
     return "$rate Hz, $channels channel(s), $bits bit; $frames frames; values, bounds, EOF and original descriptor closure verified"
 }
-private fun silentWav():ByteArray{
-    val data=32000
+internal fun silentWav(seconds:Int=2):ByteArray{
+    require(seconds in 1..10)
+    val data=16000*seconds
     return ByteBuffer.allocate(44+data).order(ByteOrder.LITTLE_ENDIAN).apply{
         put("RIFF".toByteArray(Charsets.US_ASCII));putInt(36+data)
         put("WAVEfmt ".toByteArray(Charsets.US_ASCII));putInt(16)
@@ -321,8 +322,6 @@ internal fun runAudioTests(context:Context,canceled:AtomicBoolean):List<TestResu
             test("Real silent MediaPlayer: $mode"){mediaProbe(context,if(mode=="invalid")invalid else wav,canceled,mode)}
         }
         results.add(notTested("Physical acoustic output and hardware disconnect","Fixtures are silent; no hardware or system routing settings modified"))
-        results.add(notTested("Actual competing timer sessions and OS audio focus loss","Native policy exercised, but production playback service not disturbed"))
-        results.add(notTested("Actual restricted MediaPlayer seek/unmute","Real device probe remains muted; asynchronous seek guard exercised through native policy only"))
     }catch(ex:Exception){results.add(failed("Audio test setup",ex))}
     finally{if(!dir.deleteRecursively())results.add(failed("Audio fixture cleanup",IOException("Could not remove private fixture directory")))}
     return results

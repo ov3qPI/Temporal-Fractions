@@ -40,3 +40,30 @@ pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_
 pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_routeStep(_env: *mut c_void, _obj: *mut c_void, verified: u8, seeking: u8, eligible: u8, timed_out: u8) -> i32 { route_step(verified != 0, seeking != 0, eligible != 0, timed_out != 0) }
 #[no_mangle]
 pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_drainFrames(_env: *mut c_void, _obj: *mut c_void, primer: i64, content: i64, channels: i32) -> i64 { drain_frames(primer, content, channels) }
+
+pub fn may_take_playback(isolated: bool, occupied: bool, owner_isolated: bool) -> bool {
+    !occupied || !isolated || owner_isolated
+}
+pub fn terminal_state(completed: bool, stopped: bool, blocked: bool, failed: bool) -> i32 {
+    if completed { 0 } else if stopped { 1 } else if blocked { 2 } else if failed { 3 } else { 4 }
+}
+#[no_mangle]
+pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_mayTakePlayback(_env: *mut c_void, _obj: *mut c_void, isolated: u8, occupied: u8, owner_isolated: u8) -> u8 {
+    u8::from(may_take_playback(isolated != 0, occupied != 0, owner_isolated != 0))
+}
+#[no_mangle]
+pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_terminalState(_env: *mut c_void, _obj: *mut c_void, completed: u8, stopped: u8, blocked: u8, failed: u8) -> i32 {
+    terminal_state(completed != 0, stopped != 0, blocked != 0, failed != 0)
+}
+
+pub fn same_session(instance_hi: i64, instance_lo: i64, other_hi: i64, other_lo: i64,
+    generation: i64, other_generation: i64, active: bool) -> bool {
+    instance_hi == other_hi && instance_lo == other_lo && current(generation, other_generation, active)
+}
+#[no_mangle]
+pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_sameSession(
+    _env: *mut c_void, _obj: *mut c_void, instance_hi: i64, instance_lo: i64, other_hi: i64, other_lo: i64,
+    generation: i64, other_generation: i64, active: u8
+) -> u8 {
+    u8::from(same_session(instance_hi, instance_lo, other_hi, other_lo, generation, other_generation, active != 0))
+}

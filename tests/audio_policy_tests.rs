@@ -43,3 +43,25 @@ fn drain_includes_priming_and_partial_frames() {
     assert_eq!(drain_frames(-1,5,1),-1);
     assert_eq!(drain_frames(1,1,0),-1);
 }
+
+#[test]
+fn production_priority_and_terminal_states() {
+    assert!(!may_take_playback(true, true, false));
+    assert!(may_take_playback(false, true, true));
+    assert!(may_take_playback(true, false, false));
+    assert!(may_take_playback(true, true, true));
+    assert_eq!(terminal_state(true,false,false,false),0);
+    assert_eq!(terminal_state(false,true,false,false),1);
+    assert_eq!(terminal_state(false,false,true,false),2);
+    assert_eq!(terminal_state(false,false,false,true),3);
+    assert_eq!(terminal_state(false,false,false,false),4);
+}
+
+#[test]
+fn stop_identity_includes_both_uuid_halves_and_generation() {
+    assert!(same_session(5,7,5,7,2,2,true));
+    assert!(!same_session(5,7,6,7,2,2,true));
+    assert!(!same_session(5,7,5,8,2,2,true));
+    assert!(!same_session(5,7,5,7,3,2,true));
+    assert!(!same_session(5,7,5,7,2,2,false));
+}
