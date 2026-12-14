@@ -44,12 +44,11 @@ private class Fixture(private val context: Context) : AutoCloseable {
     var rejectInstall = false
     val controller = TimerController(TimerEnvironment(
         { store() }, { now }, { permitted },
-        { run -> scheduled.remove(run.id to run.generation); Unit },
+        { run -> scheduled.remove(run.id to run.generation) },
         { run, trigger ->
             if (rejectInstall) throw IllegalStateException("Injected alarm installation failure")
             scheduled[run.id to run.generation] = trigger
-            Unit
-        }, { log.add(it); Unit }
+        }, { log.add(it) }
     ))
 
     fun store() = TimerStore(context, database)
@@ -303,13 +302,13 @@ private class LiveProbe(
     private val attempts = mutableListOf<TimerRun>()
     private val events = mutableListOf<String>()
     private val transport = AlarmTransport(context, SelfTestAlarmReceiver::class.java,
-        PROBE_ACTION, prefix, "$prefix/show", false) { events.add(it); Unit }
+        PROBE_ACTION, prefix, "$prefix/show", false) { events.add(it) }
     private var sampledClock: TimerSnapshot? = null
     private val controller = TimerController(TimerEnvironment(
         { TimerStore(context, database) }, { TimerScheduler.snapshot(context).also { sampledClock = it } },
         { TimerScheduler.authorized(context) }, transport::cancel,
         { run, trigger -> attempts.add(run); transport.install(run, trigger) },
-        { events.add(it); Unit }
+        { events.add(it) }
     ))
     private var runId: Long? = null
     private var ownsReceiver = false
@@ -476,7 +475,7 @@ private object CountdownSelfTests {
                     pending = false
                     if (dialog.isShowing) refresh()
                 }
-                probe?.start()
+                probe.start()
             }
         }.start()
     }
