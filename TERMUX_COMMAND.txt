@@ -1,1 +1,11 @@
-Use the exact-revision development ZIP saved under /storage/emulated/0/Documents/zip/TemporalFractions_v20261214T050722Z.zip. Extract it to a disposable mktemp directory under $HOME and invoke run_v20261214T050722Z.sh with the extracted project directory and test mode. The delivery command records the verified source revision; see the accompanying build delivery instructions.
+(
+    set -euo pipefail
+    shopt -s nullglob
+    WORK="$(mktemp -d "$HOME/.tf-dev.XXXXXXXX")"
+    trap 'rm -rf -- "$WORK"' EXIT
+    git clone --depth=1 --branch dev https://github.com/ov3qPI/Temporal-Fractions.git "$WORK"
+    export TF_SOURCE_REVISION="$(git -C "$WORK" rev-parse HEAD)"
+    RUNNERS=("$WORK"/run_v*.sh)
+    [[ ${#RUNNERS[@]} -eq 1 ]] || { echo "Expected exactly one build launcher." >&2; exit 1; }
+    bash "${RUNNERS[0]}" "$WORK" focused
+)

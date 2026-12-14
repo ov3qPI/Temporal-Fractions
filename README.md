@@ -22,21 +22,17 @@ The November 4, 2026 device tests confirmed app startup, timer expiration, playb
 The countdown deadline policy is implemented in Rust (see [reconciliation details](docs/COUNTDOWN_RECONCILIATION.md)); the Kotlin adapter integrates the Android framework. WavPack's existing C/JNI bridge is unchanged.
 
 - `setup_v20261214T050722Z.sh`: online dependency preparation.
-- `build_v20261214T050722Z.sh`: offline canonical ARM64 APK build, mandatory alignment and signing verification.
-- `run_v20261214T050722Z.sh`: Termux launcher with full terminal logging and verified-only installer launch.
+- `build_v20261214T053132Z.sh`: offline canonical ARM64 APK build, mandatory alignment and signing verification.
+- `run_v20261214T053132Z.sh`: Termux launcher with full terminal logging and verified-only installer launch.
 - `tests/`: Rust countdown decision tests and existing Kotlin fraction tests.
 
-Development launcher accepts `focused` (default), `full` (currently the same complete automated suites), and `skip` (still compiles current sources). Run from the extracted complete source ZIP:
-
-```bash
-bash run_v20261214T050722Z.sh "$PWD" focused
-```
+Development launcher accepts `focused` (default), `full` (currently the same complete automated suites), and `skip` (still compiles current sources). For a disposable direct-source build of the latest dev branch, use the reusable command in [TERMUX_COMMAND.txt](TERMUX_COMMAND.txt). It records the checked-out commit, runs the launcher, exports the verified APK and cleans up the checkout.
 
 The build requires the existing verified signing pair in Documents/pem/ (TemporalFractions_private_key.pem and TemporalFractions_certificate.pem); the private key is unencrypted and should not be shared or committed. Existing GitHub Actions secrets APK_KEYSTORE_BASE64 and APK_KEYSTORE_PASSWORD provide the same identity for main-only release builds. No automatic replacement key is generated. The expected certificate is verified before compilation and after signing. The installed version code baseline is 26110520; new builds use UTC Unix minutes and check against the accessible installed APK version. Target SDK remains 35; min SDK 31.
 
 The main workflow prepares the toolchain, archives the exact triggering revision's production inputs (excluding tests and setup), invokes the same offline build and retains verified APK, checksum and log artifacts. No automatic branch promotion or publication occurs.
 
-Development builds and Android runtime behavior remain unverified for this revision.
+The initial integrated dev build (d6d0605ae8526cb3946f1e051492643084e5d749) passed all nine countdown tests, all three JNI contract tests and the Kotlin fraction/timestamp tests on Termux. Native and JVM compilation completed, but the PATH-selected D8 invocation failed while looking for an unrelated R8 checksum file in Documents/txt. The canonical build now invokes the installed D8 JAR directly and checks its integrity and execution before compilation. This remediation, complete APK verification and Android runtime behavior remain unverified.
 
 ## Licensing
 

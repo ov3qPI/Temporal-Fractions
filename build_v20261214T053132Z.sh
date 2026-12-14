@@ -3,7 +3,7 @@ set +x
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-SCRIPT_ID=TemporalFractions_build_v20261214T050722Z
+SCRIPT_ID=TemporalFractions_build_v20261214T053132Z
 PROJECT="$(cd "${1:?source directory required}" && pwd)"
 MODE="${2:-focused}"
 case "$MODE" in focused|full|skip|release) ;; *) echo "Invalid test mode" >&2; exit 2;; esac
@@ -31,7 +31,7 @@ trap 'exit 143' TERM
 # Do not tee twice or use an asynchronous process substitution.
 printf "%s\nTest mode: %s\nVersion code: %s\n" "$SCRIPT_ID" "$MODE" "$VERSION_CODE"
 [[ "$VERSION_CODE" =~ ^[0-9]+$ && "$VERSION_CODE" -gt "$MIN_VERSION" && "$VERSION_CODE" -le 2100000000 ]] || fail "Invalid update version code"
-for exe in aapt2 kotlinc java javac jar apksigner keytool zip unzip zipalign clang d8 rustc git openssl sha256sum find sort sed awk grep cmp; do
+for exe in aapt2 kotlinc java javac jar apksigner keytool zip unzip zipalign clang rustc git openssl sha256sum find sort sed awk grep cmp; do
     command -v "$exe" >/dev/null || fail "Missing $exe; run the separate toolchain setup"
 done
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
@@ -47,6 +47,17 @@ fi
 ALIGN_HELP="$(zipalign -h 2>&1 || true)"
 [[ "$ALIGN_HELP" == *"-P"* ]] || fail "zipalign lacks required page-alignment support; install contemporary Android build tools"
 unzip -tqq "$JAR" || fail "Android SDK jar integrity check failed"
+# Invoke the packaged D8 JAR directly, not a PATH-selected local wrapper.
+# Termux's d8 package installs share/java/d8.jar; SDK build-tools uses lib/d8.jar.
+if [[ -x /system/bin/pm ]]; then
+    D8_JAR="${PREFIX:?Termux PREFIX unavailable}/share/java/d8.jar"
+else
+    D8_JAR="$(dirname "$(command -v aapt2)")/lib/d8.jar"
+fi
+[[ -r "$D8_JAR" && -s "$D8_JAR" ]] || fail "Packaged D8 JAR missing: $D8_JAR; prepare the d8 or Android SDK build-tools package"
+unzip -tqq "$D8_JAR" || fail "Packaged D8 JAR integrity check failed: $D8_JAR"
+D8=(java -cp "$D8_JAR" com.android.tools.r8.D8)
+"${D8[@]}" --version || fail "Packaged D8 cannot execute: $D8_JAR"
 JDK="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
 [[ -f "$JDK/include/jni.h" && -f "$JDK/include/linux/jni_md.h" ]] || fail "JDK JNI headers unavailable"
 [[ "$(git -C "$VENDOR" rev-parse HEAD 2>/dev/null)" == "$EXPECTED_VENDOR" ]] || fail "Required WavPack source not prepared"
@@ -130,7 +141,8 @@ REVISION="${TF_SOURCE_REVISION:-unavailable}"
 [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]] || REVISION=unavailable
 printf 'package %s\nobject BuildInfo { const val SOURCE_REVISION = "%s" }\n' "$ID" "$REVISION" > "$WORK/BuildInfo.kt"
 "${KOTLINC[@]}" -jvm-target 11 -no-reflect -classpath "$JAR:$WORK/classes" -include-runtime -d "$WORK/kotlin.jar" "$PROJECT/src/"*.kt "$WORK/BuildInfo.kt"
-d8 --min-api 31 --lib "$JAR" --output "$WORK/dex" "$WORK/kotlin.jar" "$WORK/java.jar"
+printf "Converting Java and Kotlin to DEX\n"
+"${D8[@]}" --min-api 31 --lib "$JAR" --output "$WORK/dex" "$WORK/kotlin.jar" "$WORK/java.jar"
 [[ -s "$WORK/dex/classes.dex" ]] || fail "DEX missing"
 printf "Packaging and aligning\n"
 aapt2 compile --dir "$PROJECT/res" -o "$WORK/compiled"
