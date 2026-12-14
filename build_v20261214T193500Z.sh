@@ -3,7 +3,7 @@ set +x
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-SCRIPT_ID=TemporalFractions_build_v20261214T190022Z
+SCRIPT_ID=TemporalFractions_build_v20261214T193500Z
 PROJECT="$(cd "${1:?source directory required}" && pwd)"
 MODE="${2:-focused}"
 case "$MODE" in focused|full|skip|release) ;; *) echo "Invalid test mode" >&2; exit 2;; esac
@@ -85,6 +85,9 @@ for f in AndroidManifest.xml native/WavPackBridge_v20261104T222055Z.c native/cou
     [[ -s "$PROJECT/$f" ]] || fail "Missing source: $f"
 done
 [[ -d "$PROJECT/res" && -d "$PROJECT/src" ]] || fail "Incomplete source tree"
+if [[ "$MODE" != release ]]; then
+    [[ -s "$PROJECT/tests/android/CountdownSelfTests_v20261214T193500Z.kt" && -s "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" ]] || fail "Development self-test inputs missing"
+fi
 [[ "$(sed -n 's/.*<manifest .*package="\([^"]*\)".*/\1/p' "$PROJECT/AndroidManifest.xml")" == "$ID" ]] || fail "Unexpected manifest application ID"
 RUST_TARGET=aarch64-linux-android
 RUST_LIBDIR="$(rustc --print target-libdir --target "$RUST_TARGET")"
@@ -149,13 +152,30 @@ strict_stage javac javac --release 11 -encoding UTF-8 -classpath "$JAR" -d "$WOR
 REVISION="${TF_SOURCE_REVISION:-unavailable}"
 [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]] || REVISION=unavailable
 printf 'package %s\nobject BuildInfo { const val SOURCE_REVISION = "%s" }\n' "$ID" "$REVISION" > "$WORK/BuildInfo.kt"
-strict_stage kotlin-app "${KOTLINC[@]}" -jvm-target 11 -no-reflect -classpath "$JAR:$WORK/classes" -include-runtime -d "$WORK/kotlin.jar" "$PROJECT/src/"*.kt "$WORK/BuildInfo.kt"
+APP_MANIFEST="$PROJECT/AndroidManifest.xml"
+EXTRA_SOURCES=()
+if [[ "$MODE" == release ]]; then
+    # Release has no self-test sources, receiver, or executable test logic.
+    printf 'package %s\ninternal object DiagnosticsActions { val entries: List<Pair<String, (android.app.Activity) -> Unit>> = emptyList() }\n' "$ID" > "$WORK/DiagnosticsActions.kt"
+    EXTRA_SOURCES+=("$WORK/DiagnosticsActions.kt")
+else
+    [[ -s "$PROJECT/tests/android/CountdownSelfTests_v20261214T193500Z.kt" ]] || fail "Development self-test sources missing"
+    EXTRA_SOURCES+=("$PROJECT/tests/android/CountdownSelfTests_v20261214T193500Z.kt" "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt")
+    APP_MANIFEST="$WORK/AndroidManifest.xml"
+    sed 's@</application>@<receiver android:name=".SelfTestAlarmReceiver" android:exported="false"/>\n</application>@' "$PROJECT/AndroidManifest.xml" > "$APP_MANIFEST"
+    [[ "$(grep -Fc 'android:name=".SelfTestAlarmReceiver" android:exported="false"' "$APP_MANIFEST")" == 1 ]] || fail "Development receiver manifest insertion failed"
+fi
+strict_stage kotlin-app "${KOTLINC[@]}" -jvm-target 11 -no-reflect -classpath "$JAR:$WORK/classes" -include-runtime -d "$WORK/kotlin.jar" "$PROJECT/src/"*.kt "$WORK/BuildInfo.kt" "${EXTRA_SOURCES[@]}"
+if [[ "$MODE" == release ]]; then
+    jar tf "$WORK/kotlin.jar" > "$WORK/kotlin-entries.txt"
+    if grep -Eq '/(CountdownSelfTests|SelfTestAlarmReceiver|FractionMathTest|LiveProbe|Fixture|TestResult)[^/]*[.]class$' "$WORK/kotlin-entries.txt"; then fail "Development test class present in release"; fi
+fi
 printf "Converting Java and Kotlin to DEX\n"
 strict_stage dex "${D8[@]}" --min-api 31 --lib "$JAR" --output "$WORK/dex" "$WORK/kotlin.jar" "$WORK/java.jar"
 [[ -s "$WORK/dex/classes.dex" ]] || fail "DEX missing"
 printf "Packaging and aligning\n"
 strict_stage resources aapt2 compile --dir "$PROJECT/res" -o "$WORK/compiled"
-strict_stage apk-link aapt2 link -I "$JAR" --manifest "$PROJECT/AndroidManifest.xml" --min-sdk-version 31 --target-sdk-version 35 --version-code "$VERSION_CODE" --version-name "$STAMP" -o "$WORK/base.apk" "$WORK/compiled/"*.flat
+strict_stage apk-link aapt2 link -I "$JAR" --manifest "$APP_MANIFEST" --min-sdk-version 31 --target-sdk-version 35 --version-code "$VERSION_CODE" --version-name "$STAMP" -o "$WORK/base.apk" "$WORK/compiled/"*.flat
 cp "$WORK/dex/"classes*.dex "$WORK/"
 cp "$WLICENSE" "$WORK/assets/wavpack_license.txt"
 cp "$PROJECT/docs/THIRD_PARTY_LICENSES.txt" "$WORK/assets/third_party_licenses.txt"

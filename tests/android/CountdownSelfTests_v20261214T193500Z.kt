@@ -1,0 +1,483 @@
+package cc0.temporalfractions.a0he7vjet48
+
+import android.app.Activity
+import android.app.Dialog
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import java.io.File
+import java.time.Instant
+import java.util.UUID
+
+// Development-only diagnostic actions. The release build supplies an empty registry.
+internal object DiagnosticsActions {
+    val entries: List<Pair<String, (Activity) -> Unit>> =
+        listOf("RUN SELF-TESTS" to { activity: Activity -> CountdownSelfTests.show(activity) })
+}
+
+private const val PROBE_ACTION = "cc0.temporalfractions.a0he7vjet48.SELF_TEST_FIRE"
+
+private data class TestResult(val name: String, val status: String, val detail: String)
+private fun passed(name: String, detail: String) = TestResult(name, "PASS", detail)
+private fun failed(name: String, ex: Throwable) =
+    TestResult(name, "FAIL", "${ex.javaClass.simpleName}: ${ex.message ?: "(no message)"}")
+private fun notTested(name: String, detail: String) = TestResult(name, "NOT TESTED", detail)
+
+// A new random database name per fixture; never open or clear the production DB.
+// SQLite is real, and reopening uses the same production SQLiteOpenHelper/schema.
+private class Fixture(private val context: Context) : AutoCloseable {
+    private val database = File(context.cacheDir, "tf_selftest_${UUID.randomUUID()}.sqlite").absolutePath
+    val scheduled = mutableMapOf<Pair<Long, Long>, Long>()
+    val log = mutableListOf<String>()
+    var now = TimerSnapshot(100_000, 50_000, 10)
+    var permitted = true
+    var rejectInstall = false
+    val controller = TimerController(TimerEnvironment(
+        { store() }, { now }, { permitted },
+        { run -> scheduled.remove(run.id to run.generation); Unit },
+        { run, trigger ->
+            if (rejectInstall) throw IllegalStateException("Injected alarm installation failure")
+            scheduled[run.id to run.generation] = trigger
+            Unit
+        }, { log.add(it); Unit }
+    ))
+
+    fun store() = TimerStore(context, database)
+    fun create(): TimerRun = store().use { db ->
+        val p = Preset(0, "Self-test", 0, 2, 14, "", "")
+        val id = db.savePreset(p)
+        db.createRun(p.copy(id = id), now.wall, now.elapsed, now.boot)
+    }
+    fun get(id: Long): TimerRun = store().use { it.getRun(id) } ?: error("Missing isolated run $id")
+    fun active() = store().use { it.activeRuns() }
+    fun expectArmed(id: Long): TimerRun = get(id).also { run ->
+        check(run.state == "armed") { "Expected armed, got ${run.state}: ${run.detail}" }
+        check(scheduled.keys == setOf(run.id to run.generation)) { "Unexpected scheduled generations: ${scheduled.keys}" }
+    }
+    override fun close() {
+        scheduled.clear()
+        if (context.getDatabasePath(database).exists()) {
+            check(context.deleteDatabase(database)) { "Could not delete isolated database $database" }
+        }
+    }
+}
+
+private fun runSimulations(context: Context): List<TestResult> {
+    val results = mutableListOf<TestResult>()
+    fun test(name: String, body: Fixture.() -> String) {
+        results += try {
+            val detail = Fixture(context).use { it.body() }
+            passed(name, detail)
+        } catch (ex: Exception) { failed(name, ex) }
+        catch (ex: LinkageError) { failed(name, ex) }
+        catch (ex: AssertionError) { failed(name, ex) }
+    }
+
+    results += try {
+        // Execute the original build-time math checks against the installed code.
+        FractionMathTest.main(emptyArray())
+        passed("Fixed-duration arithmetic and local timestamps", "Existing fraction and DST/timezone assertions executed in the installed APK")
+    } catch (ex: Exception) { failed("Fixed-duration arithmetic and local timestamps", ex) }
+    catch (ex: LinkageError) { failed("Fixed-duration arithmetic and local timestamps", ex) }
+
+    test("Simulated forward/backward clock jumps and timezone change") {
+        val first = create()
+        controller.arm(first)
+        val initial = expectArmed(first.id)
+        for (wall in listOf(1_000_000L, 10_000L)) {
+            now = now.copy(wall = wall, elapsed = now.elapsed + 500)
+            controller.restore()
+            val next = expectArmed(first.id)
+            check(next.deadlineElapsed == first.deadlineElapsed)
+            check(next.deadlineWall == wall + first.deadlineElapsed - now.elapsed)
+            check(controller.remaining(next) == first.deadlineElapsed - now.elapsed)
+            check(next.startWall == first.startWall && next.startElapsed == first.startElapsed)
+            check(next.generation > initial.generation)
+            check(scheduled.values.single() == next.deadlineWall)
+        }
+        val beforeZoneChange = expectArmed(first.id)
+        now = now.copy(wall = now.wall + 500, elapsed = now.elapsed + 500)
+        controller.restore()
+        val afterZoneChange = expectArmed(first.id)
+        check(afterZoneChange.deadlineWall == beforeZoneChange.deadlineWall)
+        check(afterZoneChange.deadlineElapsed == beforeZoneChange.deadlineElapsed)
+        "Production JNI and controller preserve the monotonic deadline; zone-change reconciliation with unchanged clock relation preserves UTC"
+    }
+    test("Simulated premature, obsolete and duplicate callbacks") {
+        val first = create()
+        controller.arm(first)
+        val old = expectArmed(first.id)
+        now = now.copy(wall = 1_000_000, elapsed = first.deadlineElapsed - 1)
+        check(controller.acceptAlarm(old.id, old.generation) == null)
+        val next = expectArmed(first.id)
+        check(next.generation > old.generation && next.deadlineElapsed == first.deadlineElapsed)
+        check(controller.acceptAlarm(old.id, old.generation) == null)
+        check(get(old.id) == next)
+        now = now.copy(wall = next.deadlineWall, elapsed = next.deadlineElapsed)
+        check(controller.acceptAlarm(next.id, next.generation) != null)
+        check(get(next.id).state == "fired")
+        check(controller.acceptAlarm(next.id, next.generation) == null)
+        check(active().isEmpty())
+        "Early alarm rearmed; stale/duplicate delivery rejected; exactly one fired transition"
+    }
+    test("Simulated same-boot timer already due during recovery") {
+        val first = create()
+        controller.arm(first)
+        val old = expectArmed(first.id)
+        now = now.copy(wall = old.deadlineWall + 1_000, elapsed = old.deadlineElapsed + 1_000)
+        controller.restore()
+        val due = expectArmed(first.id)
+        check(due.deadlineElapsed == first.deadlineElapsed)
+        check(due.deadlineWall == old.deadlineWall)
+        check(scheduled.values.single() == now.wall)
+        check(controller.acceptAlarm(due.id, due.generation) != null)
+        check(get(first.id).state == "fired")
+        "Already-due same-boot run retained its deadline and scheduled immediate delivery"
+    }
+    test("Simulated repeated reboot and persisted start history") {
+        val first = create()
+        controller.arm(first)
+        val prior = expectArmed(first.id)
+        now = TimerSnapshot(prior.deadlineWall - 3_000, 100, 11)
+        controller.restore(fromBoot = true)
+        val second = expectArmed(first.id)
+        check(second.deadlineElapsed == 3_100L && second.bootCount == 11)
+        check(second.startElapsed == first.startElapsed && second.startElapsed > now.elapsed)
+        now = TimerSnapshot(prior.deadlineWall - 1_000, 25, 12)
+        controller.restore(fromBoot = true)
+        val third = expectArmed(first.id)
+        check(third.deadlineElapsed == 1_025L && third.deadlineWall == prior.deadlineWall)
+        check(third.startWall == first.startWall && third.startElapsed == first.startElapsed)
+        now = now.copy(wall = now.wall + 60_000, elapsed = 125)
+        controller.restore()
+        val fourth = expectArmed(first.id)
+        check(fourth.deadlineElapsed == third.deadlineElapsed)
+        check(controller.remaining(fourth) == 900L)
+        "SQLite reopened across each recovery; no old-boot elapsed-time comparison"
+    }
+    test("Simulated expired timer after reboot") {
+        val first = create()
+        controller.arm(first)
+        val old = expectArmed(first.id)
+        now = TimerSnapshot(old.deadlineWall + 1, 10, 11)
+        controller.restore(fromBoot = true)
+        check(get(first.id).state == "missed" && active().isEmpty() && scheduled.isEmpty())
+        check(controller.acceptAlarm(old.id, old.generation) == null)
+        "Expired timer marked missed without requesting playback"
+    }
+    test("Simulated permission loss and timely restoration") {
+        val first = create()
+        controller.arm(first)
+        val old = expectArmed(first.id)
+        now = now.copy(elapsed = now.elapsed + 500, wall = now.wall + 500)
+        permitted = false
+        controller.restore()
+        val waiting = get(first.id)
+        check(waiting.state == "awaiting_permission" && waiting.deadlineElapsed == first.deadlineElapsed)
+        check(scheduled.isEmpty() && active().single() == waiting)
+        check(controller.acceptAlarm(old.id, old.generation) == null)
+        permitted = true
+        now = now.copy(elapsed = now.elapsed + 500, wall = now.wall + 90_000)
+        controller.restore(permissionGranted = true)
+        val recovered = expectArmed(first.id)
+        check(recovered.deadlineElapsed == first.deadlineElapsed)
+        check(recovered.generation > waiting.generation)
+        check(recovered.deadlineWall == now.wall + first.deadlineElapsed - now.elapsed)
+        "Permission restoration recovered the unexpired timer with a new generation"
+    }
+    test("Simulated permission restored after expiration") {
+        val first = create()
+        controller.arm(first)
+        val old = expectArmed(first.id)
+        // No observed revocation: Android may kill the app when access is revoked.
+        now = now.copy(wall = old.deadlineWall + 1, elapsed = old.deadlineElapsed + 1)
+        controller.restore(permissionGranted = true)
+        check(get(first.id).state == "missed" && scheduled.isEmpty())
+        check(controller.acceptAlarm(old.id, old.generation) == null)
+        val second = create()
+        controller.arm(second)
+        val armed = expectArmed(second.id)
+        permitted = false
+        controller.restore()
+        check(get(second.id).state == "awaiting_permission")
+        now = now.copy(wall = armed.deadlineWall + 1, elapsed = armed.deadlineElapsed + 1)
+        permitted = true
+        controller.restore(permissionGranted = true)
+        check(get(second.id).state == "missed" && active().isEmpty())
+        "Both observed and unobserved permission-loss histories skipped overdue sound"
+    }
+    test("Simulated permission missing when timer is already due") {
+        val first = create()
+        controller.arm(first)
+        val armed = expectArmed(first.id)
+        now = now.copy(wall = armed.deadlineWall, elapsed = armed.deadlineElapsed)
+        permitted = false
+        controller.restore()
+        check(get(first.id).state == "missed" && scheduled.isEmpty() && active().isEmpty())
+        "Expired timer with permission unavailable stayed terminal"
+    }
+    test("Simulated unknown boot identity and deadline overflow") {
+        val first = create()
+        controller.arm(first)
+        val old = expectArmed(first.id)
+        now = now.copy(boot = -1)
+        check(controller.remaining(old) == null)
+        check(controller.acceptAlarm(old.id, old.generation) == null)
+        check(get(first.id).state == "awaiting_clock" && scheduled.isEmpty())
+        now = now.copy(boot = 10, wall = Long.MAX_VALUE)
+        controller.restore()
+        check(get(first.id).state == "awaiting_clock" && scheduled.isEmpty())
+        "Uncertain clock and arithmetic overflow withheld alarm"
+    }
+    test("Simulated installation failure, retry and interrupted installation") {
+        val first = create()
+        rejectInstall = true
+        controller.arm(first)
+        val waiting = get(first.id)
+        check(waiting.state == "awaiting_schedule" && scheduled.isEmpty())
+        rejectInstall = false
+        controller.restore()
+        val next = expectArmed(first.id)
+        check(next.generation > waiting.generation)
+        // Model a process interrupted after setAlarmClock but before the armed commit.
+        store().use { db ->
+            check(db.reconcileRun(next, next.copy(state = "awaiting_schedule", detail = "Installing alarm")))
+        }
+        now = now.copy(wall = next.deadlineWall, elapsed = next.deadlineElapsed)
+        check(controller.acceptAlarm(next.id, next.generation) != null)
+        check(get(next.id).state == "fired")
+        check(controller.acceptAlarm(next.id, next.generation) == null)
+        "Retried failed installation and accepted only one matching due callback after interruption"
+    }
+    test("SQLite persistence, immutable preset snapshot and cancellation") {
+        val first = create()
+        controller.arm(first)
+        val armed = expectArmed(first.id)
+        store().use { db ->
+            val preset = db.preset(first.presetId) ?: error("Preset not persisted")
+            db.savePreset(preset.copy(name = "Changed", level = 1))
+        }
+        val reopened = get(first.id)
+        check(reopened == armed)
+        store().use { db -> check(!db.reconcileRun(first, first.copy(state = "missed"))) }
+        controller.cancel(reopened)
+        check(get(first.id).state == "canceled" && active().isEmpty() && scheduled.isEmpty())
+        check(controller.acceptAlarm(first.id, armed.generation) == null)
+        controller.restore()
+        check(get(first.id).state == "canceled")
+        "Real isolated SQLite; stale compare-and-set rejected and canceled run stayed terminal"
+    }
+    return results
+}
+
+// Declared only in the development manifest. No path to production playback or DB.
+class SelfTestAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == PROBE_ACTION) deliver?.invoke(intent)
+    }
+
+    companion object {
+        internal var deliver: ((Intent) -> Unit)? = null
+    }
+}
+
+private class LiveProbe(
+    private val context: Context,
+    private val handler: Handler,
+    private val completed: (TestResult) -> Unit
+) {
+    private val label = "Real Android exact-alarm scheduling and delivery"
+    private val token = UUID.randomUUID().toString()
+    private val database = File(context.cacheDir, "tf_selftest_$token.sqlite").absolutePath
+    private val prefix = "fractiontimer://selftest/$token"
+    private val attempts = mutableListOf<TimerRun>()
+    private val events = mutableListOf<String>()
+    private val transport = AlarmTransport(context, SelfTestAlarmReceiver::class.java,
+        PROBE_ACTION, prefix, "$prefix/show", false) { events.add(it); Unit }
+    private var sampledClock: TimerSnapshot? = null
+    private val controller = TimerController(TimerEnvironment(
+        { TimerStore(context, database) }, { TimerScheduler.snapshot(context).also { sampledClock = it } },
+        { TimerScheduler.authorized(context) }, transport::cancel,
+        { run, trigger -> attempts.add(run); transport.install(run, trigger) },
+        { events.add(it); Unit }
+    ))
+    private var runId: Long? = null
+    private var ownsReceiver = false
+    private var closed = false
+    private var deliveries = 0
+    private val receiver: (Intent) -> Unit = { receive(it) }
+    private val timeout = Runnable {
+        val result = if (TimerScheduler.authorized(context)) {
+            TestResult(label, "FAIL", "No accepted delivery in 30 seconds; callbacks=$deliveries")
+        } else notTested(label, "Exact-alarm permission became unavailable")
+        finish(result)
+    }
+
+    fun start() {
+        try {
+            if (!TimerScheduler.authorized(context)) {
+                finish(notTested(label, "Exact-alarm permission is unavailable")); return
+            }
+            val clock = TimerScheduler.snapshot(context)
+            if (clock.boot < 0) { finish(notTested(label, "Boot identity unavailable")); return }
+            if (SelfTestAlarmReceiver.deliver != null) {
+                finish(notTested(label, "Another probe is already running")); return
+            }
+            SelfTestAlarmReceiver.deliver = receiver
+            ownsReceiver = true
+            val run = TimerStore(context, database).use { db ->
+                val p = Preset(0, "Silent self-test", 0, 2, 14, "", "")
+                val id = db.savePreset(p)
+                db.createRun(p.copy(id = id), clock.wall, clock.elapsed, clock.boot)
+            }
+            runId = run.id
+            controller.arm(run)
+            val installed = TimerStore(context, database).use { it.getRun(run.id) }
+                ?: error("Probe run missing")
+            check(installed.state == "armed") { "Probe not armed: ${installed.state}: ${installed.detail}" }
+            handler.postDelayed(timeout, 30_000)
+        } catch (ex: Exception) { finish(failed(label, ex)) }
+        catch (ex: LinkageError) { finish(failed(label, ex)) }
+    }
+
+    private fun receive(intent: Intent) {
+        val id = runId ?: return
+        val generation = intent.getLongExtra("generation", -1)
+        if (closed || intent.dataString != "$prefix/$id/$generation" ||
+            intent.getLongExtra("run", -1) != id) return
+        try {
+            deliveries++
+            val before = TimerStore(context, database).use { it.getRun(id) } ?: error("Probe row missing")
+            val accepted = controller.acceptAlarm(id, generation)
+            if (accepted != null) {
+                val elapsed = sampledClock?.elapsed ?: error("Missing production clock sample")
+                check(elapsed >= before.deadlineElapsed) { "Accepted before monotonic deadline" }
+                check(TimerStore(context, database).use { it.getRun(id)?.state } == "fired")
+                check(controller.acceptAlarm(id, generation) == null)
+                finish(passed(label, "Real setAlarmClock broadcast; fired once, observed ${elapsed - before.deadlineElapsed} ms after deadline; callbacks=$deliveries"))
+            } else {
+                val current = TimerStore(context, database).use { it.getRun(id) } ?: error("Probe row lost")
+                check(current.state == "armed") { "Probe stopped: ${current.state}: ${current.detail}" }
+            }
+        } catch (ex: Exception) { finish(failed(label, ex)) }
+        catch (ex: LinkageError) { finish(failed(label, ex)) }
+    }
+
+    fun cancel() {
+        if (closed) return
+        finish(notTested(label, "Test dialog closed"))
+    }
+
+    private fun finish(result: TestResult) {
+        if (closed) return
+        closed = true
+        handler.removeCallbacks(timeout)
+        if (ownsReceiver && SelfTestAlarmReceiver.deliver === receiver) SelfTestAlarmReceiver.deliver = null
+        var final = result
+        try {
+            attempts.forEach(transport::cancel)
+            if (context.getDatabasePath(database).exists()) {
+                check(context.deleteDatabase(database)) { "Could not remove isolated probe database" }
+            }
+            check(events.none { it.contains("alarm cleanup failed") }) { "Probe alarm cleanup failed" }
+        } catch (ex: Exception) { final = failed(label, ex) }
+        val detail = (listOf(final.detail) + events).joinToString("\n  ")
+        completed(final.copy(detail = detail))
+    }
+}
+
+private object CountdownSelfTests {
+    @Suppress("DEPRECATION")
+    fun show(activity: Activity) {
+        val context = activity.applicationContext
+        val handler = Handler(Looper.getMainLooper())
+        val started = Instant.now()
+        val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
+        val dialog = Dialog(activity)
+        dialog.setTitle("Countdown self-tests")
+        val panel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(16, 16, 16, 16)
+        }
+        val display = TextView(activity).apply {
+            setTextColor(Color.RED)
+            textSize = 13f
+            setTextIsSelectable(true)
+        }
+        val scroll = ScrollView(activity).apply { addView(display) }
+        val height = (activity.resources.displayMetrics.heightPixels * 0.55).toInt()
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, height))
+        val results = mutableListOf<TestResult>()
+        var pending = true
+        var probe: LiveProbe? = null
+        fun report(): String = buildString {
+            append("Temporal Fractions — countdown self-tests\n")
+            append("Application ID: ").append(activity.packageName).append('\n')
+            append("Version: ").append(info.versionName).append('\n')
+            append("versionCode: ").append(info.longVersionCode).append('\n')
+            append("Source revision: ").append(BuildInfo.SOURCE_REVISION).append('\n')
+            append("Started UTC: ").append(started).append('\n')
+            append("Status: ").append(if (pending) "RUNNING" else "COMPLETE").append('\n')
+            append("PASS: ").append(results.count { it.status == "PASS" })
+                .append("   FAIL: ").append(results.count { it.status == "FAIL" })
+                .append("   NOT TESTED: ").append(results.count { it.status == "NOT TESTED" }).append("\n\n")
+            results.forEach { append(it.status).append(" — ").append(it.name).append("\n  ").append(it.detail).append("\n\n") }
+            if (pending) append("Running tests…")
+        }
+        fun refresh() { display.text = report() }
+        val buttons = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        buttons.addView(Button(activity).apply {
+            text = "COPY"
+            setTextColor(Color.RED)
+            setBackgroundColor(Color.BLACK)
+            setOnClickListener {
+                val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Temporal Fractions self-tests", report()))
+            }
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        buttons.addView(Button(activity).apply {
+            text = "CLOSE"
+            setTextColor(Color.RED)
+            setBackgroundColor(Color.BLACK)
+            setOnClickListener { dialog.dismiss() }
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        panel.addView(buttons)
+        dialog.setContentView(panel)
+        dialog.setOnDismissListener { probe?.cancel() }
+        dialog.show()
+        dialog.window?.setLayout((activity.resources.displayMetrics.widthPixels * 0.92).toInt(),
+            WindowManager.LayoutParams.WRAP_CONTENT)
+        refresh()
+
+        // Run SQLite and simulated scheduling on a worker; real AlarmManager delivery
+        // and its state commits remain on the main looper just like production.
+        Thread {
+            val simulated = runSimulations(context)
+            handler.post {
+                if (!dialog.isShowing || activity.isFinishing || activity.isDestroyed) return@post
+                results.addAll(simulated)
+                results.add(notTested("Actual device clock/timezone change", "System settings unchanged; only injected clock inputs tested"))
+                results.add(notTested("Actual device reboot", "No privileged reboot attempted; boot recovery simulated"))
+                results.add(notTested("Actual exact-alarm permission revocation/restoration", "System permission unchanged; permission histories simulated"))
+                refresh()
+                probe = LiveProbe(context, handler) { result ->
+                    results.add(result)
+                    pending = false
+                    if (dialog.isShowing) refresh()
+                }
+                probe?.start()
+            }
+        }.start()
+    }
+}

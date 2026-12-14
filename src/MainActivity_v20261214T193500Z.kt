@@ -14,7 +14,7 @@ import android.view.*
 import android.widget.*
 import java.util.Locale
 class MainActivity:Activity(){
-companion object {const val SOURCE_ID="MainActivity_v20261214T050722Z";const val REQUEST_FILE=301}
+companion object {const val SOURCE_ID="MainActivity_v20261214T193500Z";const val REQUEST_FILE=301}
 private val accent=Color.RED
 private val subdued=Color.RED
 private val surface=Color.BLACK
@@ -129,6 +129,9 @@ private fun showDiagnostics() {
             cb.setPrimaryClip(ClipData.newPlainText("Temporal Fractions diagnostics", diagnosticsReport()))
             note("Diagnostics copied")
         }, smallButton("CLOSE") { dialog.dismiss() }), 12)
+        for ((label, action) in DiagnosticsActions.entries) {
+            spaced(panel, smallButton(label) { dialog.dismiss(); action(this) }, 8)
+        }
     }
 }
 private fun presetMenu(p:Preset){modal(p.name){dialog,panel->spaced(panel,modalItem("DUPLICATE PRESET"){dialog.dismiss();TimerStore(this).use{it.savePreset(p.copy(id=0L,name="${p.name} copy"))};render()},8);spaced(panel,modalItem("DELETE PRESET"){dialog.dismiss();confirmDelete(p)},8)}}
