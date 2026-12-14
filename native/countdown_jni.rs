@@ -1,5 +1,6 @@
 // Primitive-only JNI ABI; neither JVM pointer is dereferenced.
 mod countdown_reconciliation;
+mod audio_policy;
 use countdown_reconciliation::*;
 use std::ffi::c_void;
 

@@ -44,7 +44,7 @@ jobs:
           set -Eeuo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/apk" "$RUNNER_TEMP/log"
-          git archive --format=zip --output="$RUNNER_TEMP/TemporalFractions_release_v$(date -u +%Y%m%dT%H%M%SZ).zip" "$GITHUB_SHA" AndroidManifest.xml native res src LICENSE docs/LICENSE_CC0.txt docs/THIRD_PARTY_LICENSES.txt build_v20261214T193500Z.sh
+          git archive --format=zip --output="$RUNNER_TEMP/TemporalFractions_release_v$(date -u +%Y%m%dT%H%M%SZ).zip" "$GITHUB_SHA" AndroidManifest.xml native res src LICENSE docs/LICENSE_CC0.txt docs/THIRD_PARTY_LICENSES.txt build_v20261214T210000Z.sh
           unzip -q "$RUNNER_TEMP"/TemporalFractions_release_v*.zip -d "$RUNNER_TEMP/release"
           echo "TF_APK_DIR=$RUNNER_TEMP/apk" >> "$GITHUB_ENV"
           echo "TF_LOG_DIR=$RUNNER_TEMP/log" >> "$GITHUB_ENV"
@@ -64,7 +64,7 @@ jobs:
           printf "%s" "$APK_KEYSTORE_PASSWORD" > "$secret_dir/password"
           unset APK_KEYSTORE_BASE64 APK_KEYSTORE_PASSWORD
           export TF_KEYSTORE="$secret_dir/key.p12" TF_KEYSTORE_PASSWORD_FILE="$secret_dir/password"
-          bash "$RUNNER_TEMP/release/build_v20261214T193500Z.sh" "$RUNNER_TEMP/release" release 2>&1 | tee "$TF_LOG_DIR/build.log"
+          bash "$RUNNER_TEMP/release/build_v20261214T210000Z.sh" "$RUNNER_TEMP/release" release 2>&1 | tee "$TF_LOG_DIR/build.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: success()
         with:

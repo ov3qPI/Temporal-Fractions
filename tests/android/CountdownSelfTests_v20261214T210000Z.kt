@@ -18,6 +18,7 @@ import android.widget.TextView
 import java.io.File
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 // Development-only diagnostic actions. The release build supplies an empty registry.
 internal object DiagnosticsActions {
@@ -27,11 +28,11 @@ internal object DiagnosticsActions {
 
 private const val PROBE_ACTION = "cc0.temporalfractions.a0he7vjet48.SELF_TEST_FIRE"
 
-private data class TestResult(val name: String, val status: String, val detail: String)
-private fun passed(name: String, detail: String) = TestResult(name, "PASS", detail)
-private fun failed(name: String, ex: Throwable) =
+internal data class TestResult(val name: String, val status: String, val detail: String)
+internal fun passed(name: String, detail: String) = TestResult(name, "PASS", detail)
+internal fun failed(name: String, ex: Throwable) =
     TestResult(name, "FAIL", "${ex.javaClass.simpleName}: ${ex.message ?: "(no message)"}")
-private fun notTested(name: String, detail: String) = TestResult(name, "NOT TESTED", detail)
+internal fun notTested(name: String, detail: String) = TestResult(name, "NOT TESTED", detail)
 
 // A new random database name per fixture; never open or clear the production DB.
 // SQLite is real, and reopening uses the same production SQLiteOpenHelper/schema.
@@ -403,7 +404,7 @@ private object CountdownSelfTests {
         val started = Instant.now()
         val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
         val dialog = Dialog(activity)
-        dialog.setTitle("Countdown self-tests")
+        dialog.setTitle("Temporal Fractions self-tests")
         val panel = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
@@ -420,8 +421,9 @@ private object CountdownSelfTests {
         val results = mutableListOf<TestResult>()
         var pending = true
         var probe: LiveProbe? = null
+        val canceled = AtomicBoolean(false)
         fun report(): String = buildString {
-            append("Temporal Fractions — countdown self-tests\n")
+            append("Temporal Fractions — self-tests\n")
             append("Application ID: ").append(activity.packageName).append('\n')
             append("Version: ").append(info.versionName).append('\n')
             append("versionCode: ").append(info.longVersionCode).append('\n')
@@ -453,7 +455,7 @@ private object CountdownSelfTests {
         }, LinearLayout.LayoutParams(0, -2, 1f))
         panel.addView(buttons)
         dialog.setContentView(panel)
-        dialog.setOnDismissListener { probe?.cancel() }
+        dialog.setOnDismissListener { canceled.set(true); probe?.cancel() }
         dialog.show()
         dialog.window?.setLayout((activity.resources.displayMetrics.widthPixels * 0.92).toInt(),
             WindowManager.LayoutParams.WRAP_CONTENT)
@@ -472,8 +474,17 @@ private object CountdownSelfTests {
                 refresh()
                 probe = LiveProbe(context, handler) { result ->
                     results.add(result)
-                    pending = false
                     if (dialog.isShowing) refresh()
+                    if (!canceled.get()) Thread {
+                        val audio = runAudioTests(context, canceled)
+                        handler.post {
+                            if (!canceled.get() && dialog.isShowing) {
+                                results.addAll(audio)
+                                pending = false
+                                refresh()
+                            }
+                        }
+                    }.start()
                 }
                 probe.start()
             }

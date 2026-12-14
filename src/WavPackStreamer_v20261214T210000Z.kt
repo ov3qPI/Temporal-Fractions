@@ -8,8 +8,8 @@ import android.os.PowerManager
 import android.os.SystemClock
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
-class WavPackStreamer(private val context:Context,private val uri:String,private val restricted:Boolean,private val started:(AudioTrack)->Unit,private val finished:(String)->Unit){
-companion object {const val SOURCE_ID="WavPackStreamer_v20261104T222055Z"}
+class WavPackStreamer(private val context:Context,private val uri:String,private val restricted:Boolean,private val started:(AudioTrack)->Unit,private val finished:(String)->Unit,private val log:(String)->Unit={AudioDiagnostics.event(context,it)}){
+companion object {const val SOURCE_ID="WavPackStreamer_v20261214T210000Z"}
 private val stopping=AtomicBoolean(false)
 private val authorized=AtomicBoolean(!restricted)
 fun authorize(){authorized.set(true)}
@@ -19,6 +19,7 @@ fun start(){worker=Thread({stream()},"temporal-wavpack-stream").also{it.start()}
 fun stop(){stopping.set(true);worker?.interrupt();try{track?.setVolume(0f);track?.pause();track?.flush()}catch(_:Exception){}}
 private fun stream(){var outcome="Completed";var handle=0L;var output:AudioTrack?=null;var wake:PowerManager.WakeLock?=null
 try {
+if(stopping.get()){outcome="Stopped";return}
 val power=context.getSystemService(Context.POWER_SERVICE) as PowerManager
 wake=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"TemporalFractions:WavPack");wake.acquire()
 context.contentResolver.openFileDescriptor(Uri.parse(uri),"r")?.use {pfd->
@@ -34,16 +35,17 @@ output=AudioTrack(attrs,format,maxOf(min*2,rate*channels*2),AudioTrack.MODE_STRE
 val a=output
 if(a.state!=AudioTrack.STATE_INITIALIZED)throw IOException("Could not initialize AudioTrack")
 track=a
-if(restricted){a.setVolume(0f);val pref=OutputRouteGuard.preferred(context);if(pref!=null){val accepted=a.setPreferredDevice(pref);AudioDiagnostics.event(context,"WavPack AudioTrack preferred=${pref.productName} type=${pref.type} accepted=$accepted")}else AudioDiagnostics.event(context,"WavPack AudioTrack: no preferred eligible device")}
-if(stopping.get())return@use
-if(restricted&&OutputRouteGuard.prereq(context)!=null)throw IOException("External audio route vanished")
+if(restricted){a.setVolume(0f);val pref=OutputRouteGuard.preferred(context);if(pref!=null){val accepted=a.setPreferredDevice(pref);log("WavPack AudioTrack preferred=${pref.productName} type=${pref.type} accepted=$accepted")}else log("WavPack AudioTrack: no preferred eligible device")}
+if(stopping.get()){outcome="Stopped";return@use}
+if(restricted&&OutputRouteGuard.prereq(context,restricted)!=null)throw IOException("External audio route vanished")
 a.play()
 if(a.playState!=AudioTrack.PLAYSTATE_PLAYING)throw IOException("AudioTrack did not begin")
-AudioDiagnostics.event(context,"WavPack AudioTrack playState=${a.playState}, sampleRate=$rate, channels=$channels")
+log("WavPack AudioTrack playState=${a.playState}, sampleRate=$rate, channels=$channels")
 started(a)
-if(restricted){val silence=FloatArray(1024*channels);while(!stopping.get()&&!authorized.get()){val wrote=a.write(silence,0,silence.size,AudioTrack.WRITE_BLOCKING);if(wrote<0)throw IOException("AudioTrack route-primer failed: $wrote");if(wrote==0)SystemClock.sleep(20)}}
+var primerSamples=0L
+if(restricted){val silence=FloatArray(1024*channels);while(!stopping.get()&&!authorized.get()){val wrote=a.write(silence,0,silence.size,AudioTrack.WRITE_BLOCKING);if(wrote<0)throw IOException("AudioTrack route-primer failed: $wrote");if(wrote==0)SystemClock.sleep(20) else primerSamples=Math.addExact(primerSamples,wrote.toLong())}}
 val buffer=FloatArray(4096*channels)
-var submitted=0L
+var contentSamples=0L
 while(!stopping.get()){
 val frames=WavPackNative.nativeRead(handle,buffer,4096)
 if(frames<0)throw IOException("WavPack decoding failed")
@@ -56,15 +58,19 @@ if(wrote<0)throw IOException("AudioTrack write failed: $wrote")
 if(wrote==0){SystemClock.sleep(10);continue}
 offset+=wrote
 }
-submitted+=offset/channels
+contentSamples=Math.addExact(contentSamples,offset.toLong())
 }
 if(!stopping.get()){
-var previous=0L;var wraps=0L
+val target=AudioPolicyNative.drainFrames(primerSamples,contentSamples,channels)
+if(target<0)throw IOException("Invalid PCM drain target")
+var previous=0L;var wraps=0L;var progressAt=SystemClock.elapsedRealtime()
 while(!stopping.get()){
 val now=a.playbackHeadPosition.toLong() and 0xffffffffL
 if(now<previous)wraps++
+if(now!=previous)progressAt=SystemClock.elapsedRealtime()
 previous=now
-if(wraps*4294967296L+now>=submitted)break
+if(wraps*4294967296L+now>=target){log("WavPack drain complete: primerSamples=$primerSamples contentSamples=$contentSamples targetFrames=$target");break}
+if(SystemClock.elapsedRealtime()-progressAt>=10000L)throw IOException("AudioTrack drain stalled")
 SystemClock.sleep(40)
 }
 }
