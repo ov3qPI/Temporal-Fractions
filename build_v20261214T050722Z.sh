@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+set +x
+set -Eeuo pipefail
+umask 077
+SCRIPT_ID=TemporalFractions_build_v20261214T050722Z
+PROJECT="$(cd "${1:?source directory required}" && pwd)"
+MODE="${2:-focused}"
+case "$MODE" in focused|full|skip|release) ;; *) echo "Invalid test mode" >&2; exit 2;; esac
+STATE="${TF_TOOLCHAIN_CACHE:-$HOME/.temporal_fractions_build}"
+DOC=/storage/emulated/0/Documents
+OUT="${TF_APK_DIR:-$DOC/apk}"
+LOGDIR="${TF_LOG_DIR:-$DOC/log}"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+ID=cc0.temporalfractions.a0he7vjet48
+CERT_SHA=a37c5a1856e278dcbc5398bbee989e57e1e97c5467afc526ab5928f48adcfb60
+MIN_VERSION=26110520
+VERSION_CODE="$(( $(date -u +%s) / 60 ))"
+VENDOR="$STATE/vendor/WavPack-5.8.1"
+EXPECTED_VENDOR=4827b9889665b937b6ed71b9c6c0123152cd7a02
+fail(){ printf "BUILD FAILED: %s\n" "$*" >&2; exit 1; }
+mkdir -p "$OUT" "$LOGDIR"
+[[ -w "$OUT" && -w "$LOGDIR" ]] || fail "Output directories not writable"
+WORK="$(mktemp -d "$HOME/.tf-build.XXXXXXXX")"
+TEMP_APK=""
+cleanup(){ rc=$?; trap - EXIT; [[ -z "$TEMP_APK" ]] || rm -f -- "$TEMP_APK"; rm -rf -- "$WORK"; exit "$rc"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+LOG="$LOGDIR/TemporalFractions_build_v${STAMP}_pid$$.log"
+# The caller (launcher or Actions) captures complete output synchronously.
+# Do not tee twice or use an asynchronous process substitution.
+printf "%s\nTest mode: %s\nVersion code: %s\n" "$SCRIPT_ID" "$MODE" "$VERSION_CODE"
+[[ "$VERSION_CODE" =~ ^[0-9]+$ && "$VERSION_CODE" -gt "$MIN_VERSION" && "$VERSION_CODE" -le 2100000000 ]] || fail "Invalid update version code"
+for exe in aapt2 kotlinc java javac jar apksigner keytool zip unzip zipalign clang d8 rustc git openssl sha256sum find sort sed awk grep cmp; do
+    command -v "$exe" >/dev/null || fail "Missing $exe; run the separate toolchain setup"
+done
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
+JAR="${ANDROID_JAR:-}"
+if [[ -z "$JAR" ]]; then
+    for sdk in "$SDK" "${PREFIX:-/nonexistent}/share/android-sdk" "$HOME/android-sdk"; do
+        [[ -d "$sdk/platforms" ]] || continue
+        JAR="$(find "$sdk/platforms" -mindepth 2 -maxdepth 2 -name android.jar -type f | sort -V | tail -n1)"
+        [[ -z "$JAR" ]] || break
+    done
+fi
+[[ -s "$JAR" ]] || fail "Android platform android.jar unavailable; prepare API 35 or newer"
+unzip -tqq "$JAR" || fail "Android SDK jar integrity check failed"
+JDK="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
+[[ -f "$JDK/include/jni.h" && -f "$JDK/include/linux/jni_md.h" ]] || fail "JDK JNI headers unavailable"
+[[ "$(git -C "$VENDOR" rev-parse HEAD 2>/dev/null)" == "$EXPECTED_VENDOR" ]] || fail "Required WavPack source not prepared"
+[[ -z "$(git -C "$VENDOR" status --porcelain --untracked-files=all)" ]] || fail "WavPack source differs from the verified upstream revision"
+WLICENSE="$VENDOR/license.txt"
+[[ -f "$WLICENSE" ]] || WLICENSE="$VENDOR/LICENSE"
+[[ -f "$WLICENSE" && -f "$VENDOR/include/wavpack.h" ]] || fail "Incomplete WavPack source"
+NATIVE_SRCS=(common_utils decorr_utils entropy_utils extra1 extra2 open_utils open_filename open_legacy open_raw pack pack_dns pack_floats pack_utils read_words tags tag_utils unpack unpack_floats unpack_seek unpack_utils write_words)
+NATIVE_FILES=()
+for item in "${NATIVE_SRCS[@]}"; do
+    [[ -f "$VENDOR/src/$item.c" ]] || fail "Missing upstream source: $item.c"
+    NATIVE_FILES+=("$VENDOR/src/$item.c")
+done
+for f in AndroidManifest.xml native/WavPackBridge_v20261104T222055Z.c native/countdown_reconciliation.rs native/countdown_jni.rs src/WavPackNative.java docs/LICENSE_CC0.txt docs/THIRD_PARTY_LICENSES.txt; do
+    [[ -s "$PROJECT/$f" ]] || fail "Missing source: $f"
+done
+[[ -d "$PROJECT/res" && -d "$PROJECT/src" ]] || fail "Incomplete source tree"
+[[ "$(sed -n 's/.*<manifest .*package="\([^"]*\)".*/\1/p' "$PROJECT/AndroidManifest.xml")" == "$ID" ]] || fail "Unexpected manifest application ID"
+RUST_TARGET=aarch64-linux-android
+RUST_LIBDIR="$(rustc --print target-libdir --target "$RUST_TARGET")"
+compgen -G "$RUST_LIBDIR/libstd-*.rlib" >/dev/null || fail "Rust Android ARM64 standard library unavailable"
+CLANG="${TF_ANDROID_CLANG:-$(command -v clang)}"
+[[ -x "$CLANG" ]] || fail "Android clang unavailable"
+printf '\nPreflighting signing identity\n'
+if [[ -n "${TF_KEYSTORE:-}" || -n "${TF_KEYSTORE_PASSWORD_FILE:-}" ]]; then
+    [[ -s "${TF_KEYSTORE:-}" && -s "${TF_KEYSTORE_PASSWORD_FILE:-}" ]] || fail "CI keystore/password file missing"
+    keytool -list -storetype PKCS12 -keystore "$TF_KEYSTORE" -storepass:file "$TF_KEYSTORE_PASSWORD_FILE" -alias temporalfractions > "$WORK/keytool.txt" || fail "Keystore password or alias invalid"
+    grep -q "PrivateKeyEntry" "$WORK/keytool.txt" || fail "Signing alias is not a private key entry"
+    keytool -exportcert -rfc -storetype PKCS12 -keystore "$TF_KEYSTORE" -storepass:file "$TF_KEYSTORE_PASSWORD_FILE" -alias temporalfractions > "$WORK/cert.pem"
+    openssl pkcs12 -in "$TF_KEYSTORE" -passin "file:$TF_KEYSTORE_PASSWORD_FILE" -nocerts -noenc | openssl pkey -pubout > "$WORK/key.pub"
+    SIGN=(--ks "$TF_KEYSTORE" --ks-type PKCS12 --ks-key-alias temporalfractions --ks-pass "file:$TF_KEYSTORE_PASSWORD_FILE" --key-pass "file:$TF_KEYSTORE_PASSWORD_FILE")
+else
+    KEY="$DOC/pem/TemporalFractions_private_key.pem"
+    CERT="$DOC/pem/TemporalFractions_certificate.pem"
+    [[ -s "$KEY" && -s "$CERT" ]] || fail "Missing original PEM credentials; never generate a replacement"
+    openssl pkey -in "$KEY" -passin pass: -pubout > "$WORK/key.pub" || fail "Invalid or encrypted PEM private key"
+    openssl x509 -in "$CERT" -out "$WORK/cert.pem" || fail "Invalid X.509 certificate"
+    openssl pkcs8 -topk8 -nocrypt -in "$KEY" -passin pass: -outform DER -out "$WORK/key.pk8"
+    SIGN=(--key "$WORK/key.pk8" --cert "$WORK/cert.pem")
+fi
+openssl x509 -in "$WORK/cert.pem" -pubkey -noout > "$WORK/cert.pub"
+cmp -s "$WORK/key.pub" "$WORK/cert.pub" || fail "Private key and certificate do not match"
+ACTUAL="$(openssl x509 -in "$WORK/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d : | tr A-F a-f)"
+[[ "$ACTUAL" == "$CERT_SHA" ]] || fail "Unexpected signing certificate: $ACTUAL"
+printf "Signing certificate verified: %s\n" "$ACTUAL"
+if [[ -x /system/bin/pm ]]; then
+    installed="$(/system/bin/pm path "$ID" | sed -n 's/^package:\(.*\/base\.apk\)$/\1/p' | head -n1 || true)"
+    if [[ -n "$installed" ]]; then
+        current="$(apksigner verify --print-certs "$installed")" || fail "Cannot verify installed APK"
+        printf "%s\n" "$current" | grep -Fiq "certificate SHA-256 digest: $CERT_SHA" || fail "Installed signer does not match"
+        installed_badging="$(aapt2 dump badging "$installed")"
+        installed_code="$(printf "%s\n" "$installed_badging" | sed -n 's/^package: .*versionCode=\x27\([0-9]*\)\x27.*/\1/p')"
+        [[ "$installed_code" =~ ^[0-9]+$ && "$VERSION_CODE" -ge "$installed_code" ]] || fail "Version downgrade or unreadable installed version"
+    fi
+fi
+KOTLINC=(kotlinc)
+JANSI_DIR="${PREFIX:-/nonexistent}/lib/jansi"
+[[ ! -f "$JANSI_DIR/libjansi.so" ]] || KOTLINC+=("-J-Dlibrary.jansi.path=$JANSI_DIR")
+case "$MODE" in
+    focused|full)
+        [[ -f "$PROJECT/tests/countdown_reconciliation_tests.rs" && -f "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" ]] || fail "Test sources missing"
+        rustc --edition=2021 --test "$PROJECT/tests/countdown_reconciliation_tests.rs" -o "$WORK/countdown_tests"
+        "$WORK/countdown_tests"
+        "${KOTLINC[@]}" "$PROJECT/src/TimeMath_v20261104T222055Z.kt" "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" -include-runtime -d "$WORK/math-test.jar"
+        java -cp "$WORK/math-test.jar" "$ID.FractionMathTest"
+        printf "Tests passed: %s (all currently available automated suites)\n" "$MODE" ;;
+    skip) printf "Development tests intentionally skipped\n" ;;
+    release) printf "Tests omitted by release-package design\n" ;;
+esac
+mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/compiled" "$WORK/lib/arm64-v8a" "$WORK/assets"
+printf "Building native libraries\n"
+"$CLANG" --target=aarch64-linux-android31 -std=c11 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DHAVE___BUILTIN_CLZ=1 -O2 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -shared -Wl,--gc-sections -Wl,--no-undefined -Wl,-z,max-page-size=16384 -I"$VENDOR/include" -I"$VENDOR/src" -I"$JDK/include" -I"$JDK/include/linux" "$PROJECT/native/WavPackBridge_v20261104T222055Z.c" "${NATIVE_FILES[@]}" -lm -o "$WORK/lib/arm64-v8a/libtemporalwavpack.so"
+rustc --edition=2021 --crate-type=cdylib --target "$RUST_TARGET" -C opt-level=2 -C panic=abort -C "linker=$CLANG" -C link-arg=--target=aarch64-linux-android31 -C link-arg=-Wl,-z,max-page-size=16384 "$PROJECT/native/countdown_jni.rs" -o "$WORK/lib/arm64-v8a/libtemporalcountdown.so"
+[[ -s "$WORK/lib/arm64-v8a/libtemporalwavpack.so" && -s "$WORK/lib/arm64-v8a/libtemporalcountdown.so" ]] || fail "Native libraries incomplete"
+printf "Compiling Java and Kotlin\n"
+javac --release 11 -encoding UTF-8 -classpath "$JAR" -d "$WORK/classes" "$PROJECT/src/WavPackNative.java"
+(cd "$WORK/classes" && jar cf "$WORK/java.jar" .)
+REVISION="${TF_SOURCE_REVISION:-unavailable}"
+[[ "$REVISION" =~ ^[a-f0-9]{40}$ ]] || REVISION=unavailable
+printf 'package %s\nobject BuildInfo { const val SOURCE_REVISION = "%s" }\n' "$ID" "$REVISION" > "$WORK/BuildInfo.kt"
+"${KOTLINC[@]}" -jvm-target 11 -no-reflect -classpath "$JAR:$WORK/classes" -include-runtime -d "$WORK/kotlin.jar" "$PROJECT/src/"*.kt "$WORK/BuildInfo.kt"
+d8 --min-api 31 --lib "$JAR" --output "$WORK/dex" "$WORK/kotlin.jar" "$WORK/java.jar"
+[[ -s "$WORK/dex/classes.dex" ]] || fail "DEX missing"
+printf "Packaging and aligning\n"
+aapt2 compile --dir "$PROJECT/res" -o "$WORK/compiled"
+aapt2 link -I "$JAR" --manifest "$PROJECT/AndroidManifest.xml" --min-sdk-version 31 --target-sdk-version 35 --version-code "$VERSION_CODE" --version-name "$STAMP" -o "$WORK/base.apk" "$WORK/compiled/"*.flat
+cp "$WORK/dex/"classes*.dex "$WORK/"
+cp "$WLICENSE" "$WORK/assets/wavpack_license.txt"
+cp "$PROJECT/docs/THIRD_PARTY_LICENSES.txt" "$WORK/assets/third_party_licenses.txt"
+cp "$PROJECT/docs/LICENSE_CC0.txt" "$WORK/assets/app_license_cc0.txt"
+(cd "$WORK" && zip -q -u base.apk classes*.dex lib/arm64-v8a/*.so assets/*)
+zipalign -P 16 -f 4 "$WORK/base.apk" "$WORK/aligned.apk"
+apksigner sign "${SIGN[@]}" --out "$WORK/signed.apk" "$WORK/aligned.apk"
+printf "Verifying APK signature, alignment and identity\n"
+apksigner verify --verbose --print-certs "$WORK/signed.apk" > "$WORK/signature.txt"
+cat "$WORK/signature.txt"
+grep -Fiq "certificate SHA-256 digest: $CERT_SHA" "$WORK/signature.txt" || fail "Final APK signer mismatch"
+zipalign -c -P 16 4 "$WORK/signed.apk"
+badging="$(aapt2 dump badging "$WORK/signed.apk")"
+printf "%s\n" "$badging" | grep -F "package: name='$ID' versionCode='$VERSION_CODE'" >/dev/null || fail "Final APK identity/version mismatch"
+for lib in libtemporalwavpack.so libtemporalcountdown.so; do unzip -p "$WORK/signed.apk" "lib/arm64-v8a/$lib" > "$WORK/verified-$lib"; cmp -s "$WORK/verified-$lib" "$WORK/lib/arm64-v8a/$lib" || fail "Native library missing or changed: $lib"; done
+APK="$OUT/TemporalFractions_v${STAMP}_pid$$.apk"
+TEMP_APK="$(mktemp "$OUT/.TemporalFractions.XXXXXXXX")"
+cp "$WORK/signed.apk" "$TEMP_APK"
+cmp -s "$WORK/signed.apk" "$TEMP_APK" || fail "Persistent APK copy failed verification"
+mv -- "$TEMP_APK" "$APK"
+TEMP_APK=""
+(cd "$OUT" && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
+printf "BUILD SUCCESS: %s\n" "$APK"
+if [[ -n "${TF_APK_RESULT_FILE:-}" ]]; then printf "%s\n" "$APK" > "$TF_APK_RESULT_FILE"; fi
