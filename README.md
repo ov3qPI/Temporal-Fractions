@@ -21,9 +21,9 @@ The November 4, 2026 device tests confirmed app startup, timer expiration, playb
 
 The countdown deadline policy is implemented in Rust (see [reconciliation details](docs/COUNTDOWN_RECONCILIATION.md)); the Kotlin adapter integrates the Android framework. WavPack's existing C/JNI bridge is unchanged.
 
-- `setup_v20261214T050722Z.sh`: online dependency preparation.
-- `build_v20261214T053132Z.sh`: offline canonical ARM64 APK build, mandatory alignment and signing verification.
-- `run_v20261214T053132Z.sh`: Termux launcher with full terminal logging and verified-only installer launch.
+- `setup_v20261214T190022Z.sh`: online dependency preparation.
+- `build_v20261214T190022Z.sh`: offline canonical ARM64 APK build, mandatory alignment and signing verification.
+- `run_v20261214T190022Z.sh`: Termux launcher with full terminal logging and verified-only installer launch.
 - `tests/`: Rust countdown decision tests and existing Kotlin fraction tests.
 
 Development launcher accepts `focused` (default), `full` (currently the same complete automated suites), and `skip` (still compiles current sources). For a disposable direct-source build of the latest dev branch, use the reusable command in [TERMUX_COMMAND.txt](TERMUX_COMMAND.txt). It records the checked-out commit, runs the launcher, exports the verified APK and cleans up the checkout.
@@ -32,7 +32,7 @@ The build requires the existing verified signing pair in Documents/pem/ (Tempora
 
 The main workflow prepares the toolchain, archives the exact triggering revision's production inputs (excluding tests and setup), invokes the same offline build and retains verified APK, checksum and log artifacts. No automatic branch promotion or publication occurs.
 
-The initial integrated dev build (d6d0605ae8526cb3946f1e051492643084e5d749) passed all nine countdown tests, all three JNI contract tests and the Kotlin fraction/timestamp tests on Termux. Native and JVM compilation completed, but the PATH-selected D8 invocation failed while looking for an unrelated R8 checksum file in Documents/txt. The canonical build now invokes the installed D8 JAR directly and checks its integrity and execution before compilation. This remediation, complete APK verification and Android runtime behavior remain unverified.
+The initial integrated dev build (d6d0605ae8526cb3946f1e051492643084e5d749) passed all nine countdown tests, all three JNI contract tests and the Kotlin fraction/timestamp tests on Termux. Native and JVM compilation completed, but the PATH-selected D8 invocation failed while looking for an unrelated R8 checksum file in Documents/txt. Revision ee22a8e697b8154015ec7321741588af25cd094e produced a signed, alignment- and identity-verified APK on Termux (20261214T053351Z), but D8 9.2.4 emitted Kotlin 2.5 metadata incompatibility warnings and Kotlin attempted to load an incompatible Jansi native library. It is not a clean build. The toolchain setup now selects the latest numerical stable R8 release published in Google Maven, validates the publisher SHA-256 checksum or SHA-1 when SHA-256 is unavailable, and caches the standalone JAR under its own SHA-256. An existing shared-storage JAR is reused only if it matches the publisher checksum. The offline build verifies the cached SHA-256 and exact D8 version, disables Kotlin's color-dependent native console probe and treats compiler/toolchain diagnostic warnings as build failures before APK delivery. It does not suppress warnings. Both Termux and GitHub Actions use the same prepared R8 cache contract. These changes have not yet been tested in a full Android build.
 
 ## Licensing
 

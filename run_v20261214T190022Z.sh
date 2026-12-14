@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-SCRIPT_ID=TemporalFractions_run_v20261214T053132Z
+SCRIPT_ID=TemporalFractions_run_v20261214T190022Z
 PROJECT="$(cd "${1:?source directory}" && pwd)"
 MODE="${2:-focused}"
 DOC=/storage/emulated/0/Documents
@@ -14,9 +14,9 @@ if (
     set -Eeuo pipefail
     echo "$SCRIPT_ID"
     if command -v curl >/dev/null && curl --head --fail --silent --show-error --connect-timeout 5 --max-time 10 https://github.com >/dev/null 2>&1; then
-        if ! bash "$PROJECT/setup_v20261214T050722Z.sh"; then echo "Setup failed; attempting offline preflight with existing tools"; fi
+        if ! bash "$PROJECT/setup_v20261214T190022Z.sh"; then echo "Setup failed; attempting offline preflight with existing tools"; fi
     else echo "Network unavailable or curl missing; attempting offline preflight"; fi
-    bash "$PROJECT/build_v20261214T053132Z.sh" "$PROJECT" "$MODE"
+    bash "$PROJECT/build_v20261214T190022Z.sh" "$PROJECT" "$MODE"
 ) 2>&1 | tee "$LOG"; then
     [[ -s "$TF_APK_RESULT_FILE" ]] || { echo "Build result missing" >&2; exit 1; }
     APK="$(cat "$TF_APK_RESULT_FILE")"

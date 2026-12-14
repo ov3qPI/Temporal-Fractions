@@ -3,7 +3,7 @@ set +x
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-SCRIPT_ID=TemporalFractions_build_v20261214T053132Z
+SCRIPT_ID=TemporalFractions_build_v20261214T190022Z
 PROJECT="$(cd "${1:?source directory required}" && pwd)"
 MODE="${2:-focused}"
 case "$MODE" in focused|full|skip|release) ;; *) echo "Invalid test mode" >&2; exit 2;; esac
@@ -27,11 +27,21 @@ cleanup(){ rc=$?; trap - EXIT; [[ -z "$TEMP_APK" ]] || rm -f -- "$TEMP_APK"; rm 
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-# The caller (launcher or Actions) captures complete output synchronously.
-# Do not tee twice or use an asynchronous process substitution.
+strict_stage(){
+    local stage="$1" report rc
+    shift
+    report="$WORK/$stage.log"
+    if ! "$@" 2>&1 | tee "$report"; then fail "$stage failed; see terminal log"; fi
+    if grep -Eiq '(^|[[:space:]:])(warning(\[[^]]+\])?:|w:|error(\[[^]]+\])?:|fatal error:)|(^|[[:space:]])[0-9]+ warnings? (generated|emitted)|Failed to load native library|UnsatisfiedLinkError|NoClassDefFoundError|Exception in thread|malformed kotlin\.metadata|maximum supported version|^Note:.*(deprecated|unchecked|unsafe)' "$report"; then
+        fail "$stage emitted unresolved compiler/toolchain diagnostics; APK delivery withheld"
+    else
+        rc=$?
+        [[ "$rc" == 1 ]] || fail "Could not inspect $stage diagnostics"
+    fi
+}
 printf "%s\nTest mode: %s\nVersion code: %s\n" "$SCRIPT_ID" "$MODE" "$VERSION_CODE"
 [[ "$VERSION_CODE" =~ ^[0-9]+$ && "$VERSION_CODE" -gt "$MIN_VERSION" && "$VERSION_CODE" -le 2100000000 ]] || fail "Invalid update version code"
-for exe in aapt2 kotlinc java javac jar apksigner keytool zip unzip zipalign clang rustc git openssl sha256sum find sort sed awk grep cmp; do
+for exe in aapt2 kotlinc java javac jar apksigner keytool zip unzip zipalign clang rustc git openssl sha256sum find sort sed awk grep cmp tee; do
     command -v "$exe" >/dev/null || fail "Missing $exe; run the separate toolchain setup"
 done
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/android-sdk}}"
@@ -47,17 +57,17 @@ fi
 ALIGN_HELP="$(zipalign -h 2>&1 || true)"
 [[ "$ALIGN_HELP" == *"-P"* ]] || fail "zipalign lacks required page-alignment support; install contemporary Android build tools"
 unzip -tqq "$JAR" || fail "Android SDK jar integrity check failed"
-# Invoke the packaged D8 JAR directly, not a PATH-selected local wrapper.
-# Termux's d8 package installs share/java/d8.jar; SDK build-tools uses lib/d8.jar.
-if [[ -x /system/bin/pm ]]; then
-    D8_JAR="${PREFIX:?Termux PREFIX unavailable}/share/java/d8.jar"
-else
-    D8_JAR="$(dirname "$(command -v aapt2)")/lib/d8.jar"
-fi
-[[ -r "$D8_JAR" && -s "$D8_JAR" ]] || fail "Packaged D8 JAR missing: $D8_JAR; prepare the d8 or Android SDK build-tools package"
-unzip -tqq "$D8_JAR" || fail "Packaged D8 JAR integrity check failed: $D8_JAR"
+R8_DIR="$STATE/r8"
+[[ -s "$R8_DIR/current" ]] || fail "Verified standalone R8 cache missing; run toolchain setup"
+read -r R8_VERSION R8_SHA EXTRA < "$R8_DIR/current" || fail "Invalid R8 cache selection"
+[[ "$R8_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$R8_SHA" =~ ^[a-f0-9]{64}$ && -z "$EXTRA" ]] || fail "Invalid R8 cache selection"
+D8_JAR="$R8_DIR/r8-$R8_VERSION-$R8_SHA.jar"
+[[ -s "$D8_JAR" ]] || fail "Selected R8 JAR missing: $D8_JAR"
+printf '%s  %s\n' "$R8_SHA" "$D8_JAR" | sha256sum --check --status || fail "Cached R8 SHA-256 mismatch; rerun toolchain setup"
+unzip -tqq "$D8_JAR" || fail "Standalone R8 JAR integrity check failed"
 D8=(java -cp "$D8_JAR" com.android.tools.r8.D8)
-"${D8[@]}" --version || fail "Packaged D8 cannot execute: $D8_JAR"
+strict_stage d8-version "${D8[@]}" --version
+[[ "$(awk 'NR==1 {print $1, $2}' "$WORK/d8-version.log")" == "D8 $R8_VERSION" ]] || fail "R8 version does not match the selected stable release"
 JDK="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
 [[ -f "$JDK/include/jni.h" && -f "$JDK/include/linux/jni_md.h" ]] || fail "JDK JNI headers unavailable"
 [[ "$(git -C "$VENDOR" rev-parse HEAD 2>/dev/null)" == "$EXPECTED_VENDOR" ]] || fail "Required WavPack source not prepared"
@@ -113,17 +123,16 @@ if [[ -x /system/bin/pm ]]; then
         [[ "$installed_code" =~ ^[0-9]+$ && "$VERSION_CODE" -ge "$installed_code" ]] || fail "Version downgrade or unreadable installed version"
     fi
 fi
-KOTLINC=(kotlinc)
-JANSI_DIR="${PREFIX:-/nonexistent}/lib/jansi"
-[[ ! -f "$JANSI_DIR/libjansi.so" ]] || KOTLINC+=("-J-Dlibrary.jansi.path=$JANSI_DIR")
+KOTLINC=(kotlinc -J-Dkotlin.colors.enabled=false)
+strict_stage kotlin-version "${KOTLINC[@]}" -version
 case "$MODE" in
     focused|full)
         [[ -f "$PROJECT/tests/countdown_reconciliation_tests.rs" && -f "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" ]] || fail "Test sources missing"
-        rustc --edition=2021 --test "$PROJECT/tests/countdown_reconciliation_tests.rs" -o "$WORK/countdown_tests"
+        strict_stage countdown-test-compile rustc --edition=2021 --test "$PROJECT/tests/countdown_reconciliation_tests.rs" -o "$WORK/countdown_tests"
         "$WORK/countdown_tests"
-        rustc --edition=2021 --test "$PROJECT/tests/countdown_jni_tests.rs" -o "$WORK/countdown_jni_tests"
+        strict_stage jni-test-compile rustc --edition=2021 --test "$PROJECT/tests/countdown_jni_tests.rs" -o "$WORK/countdown_jni_tests"
         "$WORK/countdown_jni_tests"
-        "${KOTLINC[@]}" "$PROJECT/src/TimeMath_v20261104T222055Z.kt" "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" -include-runtime -d "$WORK/math-test.jar"
+        strict_stage math-test-compile "${KOTLINC[@]}" "$PROJECT/src/TimeMath_v20261104T222055Z.kt" "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" -include-runtime -d "$WORK/math-test.jar"
         java -cp "$WORK/math-test.jar" "$ID.FractionMathTest"
         printf "Tests passed: %s (all currently available automated suites)\n" "$MODE" ;;
     skip) printf "Development tests intentionally skipped\n" ;;
@@ -131,34 +140,33 @@ case "$MODE" in
 esac
 mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/compiled" "$WORK/lib/arm64-v8a" "$WORK/assets"
 printf "Building native libraries\n"
-"$CLANG" --target=aarch64-linux-android31 -std=c11 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DHAVE___BUILTIN_CLZ=1 -O2 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -shared -Wl,--gc-sections -Wl,--no-undefined -Wl,-z,max-page-size=16384 -I"$VENDOR/include" -I"$VENDOR/src" -I"$JDK/include" -I"$JDK/include/linux" "$PROJECT/native/WavPackBridge_v20261104T222055Z.c" "${NATIVE_FILES[@]}" -lm -o "$WORK/lib/arm64-v8a/libtemporalwavpack.so"
-rustc --edition=2021 --crate-type=cdylib --target "$RUST_TARGET" -C opt-level=2 -C panic=abort -C "linker=$CLANG" -C link-arg=--target=aarch64-linux-android31 -C link-arg=-Wl,-z,max-page-size=16384 "$PROJECT/native/countdown_jni.rs" -o "$WORK/lib/arm64-v8a/libtemporalcountdown.so"
+strict_stage wavpack-native "$CLANG" --target=aarch64-linux-android31 -std=c11 -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DHAVE___BUILTIN_CLZ=1 -O2 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -shared -Wl,--gc-sections -Wl,--no-undefined -Wl,-z,max-page-size=16384 -I"$VENDOR/include" -I"$VENDOR/src" -I"$JDK/include" -I"$JDK/include/linux" "$PROJECT/native/WavPackBridge_v20261104T222055Z.c" "${NATIVE_FILES[@]}" -lm -o "$WORK/lib/arm64-v8a/libtemporalwavpack.so"
+strict_stage countdown-native rustc --edition=2021 --crate-type=cdylib --target "$RUST_TARGET" -C opt-level=2 -C panic=abort -C "linker=$CLANG" -C link-arg=--target=aarch64-linux-android31 -C link-arg=-Wl,-z,max-page-size=16384 "$PROJECT/native/countdown_jni.rs" -o "$WORK/lib/arm64-v8a/libtemporalcountdown.so"
 [[ -s "$WORK/lib/arm64-v8a/libtemporalwavpack.so" && -s "$WORK/lib/arm64-v8a/libtemporalcountdown.so" ]] || fail "Native libraries incomplete"
 printf "Compiling Java and Kotlin\n"
-javac --release 11 -encoding UTF-8 -classpath "$JAR" -d "$WORK/classes" "$PROJECT/src/WavPackNative.java"
+strict_stage javac javac --release 11 -encoding UTF-8 -classpath "$JAR" -d "$WORK/classes" "$PROJECT/src/WavPackNative.java"
 (cd "$WORK/classes" && jar cf "$WORK/java.jar" .)
 REVISION="${TF_SOURCE_REVISION:-unavailable}"
 [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]] || REVISION=unavailable
 printf 'package %s\nobject BuildInfo { const val SOURCE_REVISION = "%s" }\n' "$ID" "$REVISION" > "$WORK/BuildInfo.kt"
-"${KOTLINC[@]}" -jvm-target 11 -no-reflect -classpath "$JAR:$WORK/classes" -include-runtime -d "$WORK/kotlin.jar" "$PROJECT/src/"*.kt "$WORK/BuildInfo.kt"
+strict_stage kotlin-app "${KOTLINC[@]}" -jvm-target 11 -no-reflect -classpath "$JAR:$WORK/classes" -include-runtime -d "$WORK/kotlin.jar" "$PROJECT/src/"*.kt "$WORK/BuildInfo.kt"
 printf "Converting Java and Kotlin to DEX\n"
-"${D8[@]}" --min-api 31 --lib "$JAR" --output "$WORK/dex" "$WORK/kotlin.jar" "$WORK/java.jar"
+strict_stage dex "${D8[@]}" --min-api 31 --lib "$JAR" --output "$WORK/dex" "$WORK/kotlin.jar" "$WORK/java.jar"
 [[ -s "$WORK/dex/classes.dex" ]] || fail "DEX missing"
 printf "Packaging and aligning\n"
-aapt2 compile --dir "$PROJECT/res" -o "$WORK/compiled"
-aapt2 link -I "$JAR" --manifest "$PROJECT/AndroidManifest.xml" --min-sdk-version 31 --target-sdk-version 35 --version-code "$VERSION_CODE" --version-name "$STAMP" -o "$WORK/base.apk" "$WORK/compiled/"*.flat
+strict_stage resources aapt2 compile --dir "$PROJECT/res" -o "$WORK/compiled"
+strict_stage apk-link aapt2 link -I "$JAR" --manifest "$PROJECT/AndroidManifest.xml" --min-sdk-version 31 --target-sdk-version 35 --version-code "$VERSION_CODE" --version-name "$STAMP" -o "$WORK/base.apk" "$WORK/compiled/"*.flat
 cp "$WORK/dex/"classes*.dex "$WORK/"
 cp "$WLICENSE" "$WORK/assets/wavpack_license.txt"
 cp "$PROJECT/docs/THIRD_PARTY_LICENSES.txt" "$WORK/assets/third_party_licenses.txt"
 cp "$PROJECT/docs/LICENSE_CC0.txt" "$WORK/assets/app_license_cc0.txt"
 (cd "$WORK" && zip -q -u base.apk classes*.dex lib/arm64-v8a/*.so assets/*)
-zipalign -P 16 -f 4 "$WORK/base.apk" "$WORK/aligned.apk"
-apksigner sign "${SIGN[@]}" --out "$WORK/signed.apk" "$WORK/aligned.apk"
+strict_stage align zipalign -P 16 -f 4 "$WORK/base.apk" "$WORK/aligned.apk"
+strict_stage apk-sign apksigner sign "${SIGN[@]}" --out "$WORK/signed.apk" "$WORK/aligned.apk"
 printf "Verifying APK signature, alignment and identity\n"
-apksigner verify --verbose --print-certs "$WORK/signed.apk" > "$WORK/signature.txt"
-cat "$WORK/signature.txt"
-grep -Fiq "certificate SHA-256 digest: $CERT_SHA" "$WORK/signature.txt" || fail "Final APK signer mismatch"
-zipalign -c -P 16 4 "$WORK/signed.apk"
+strict_stage signature apksigner verify --verbose --print-certs "$WORK/signed.apk"
+grep -Fiq "certificate SHA-256 digest: $CERT_SHA" "$WORK/signature.log" || fail "Final APK signer mismatch"
+strict_stage align-verify zipalign -c -P 16 4 "$WORK/signed.apk"
 badging="$(aapt2 dump badging "$WORK/signed.apk")"
 printf "%s\n" "$badging" | grep -F "package: name='$ID' versionCode='$VERSION_CODE' versionName='$STAMP'" >/dev/null || fail "Final APK identity/version mismatch"
 for lib in libtemporalwavpack.so libtemporalcountdown.so; do unzip -p "$WORK/signed.apk" "lib/arm64-v8a/$lib" > "$WORK/verified-$lib"; cmp -s "$WORK/verified-$lib" "$WORK/lib/arm64-v8a/$lib" || fail "Native library missing or changed: $lib"; done
