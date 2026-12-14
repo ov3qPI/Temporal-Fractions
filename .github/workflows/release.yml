@@ -44,7 +44,8 @@ jobs:
           set -Eeuo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/apk" "$RUNNER_TEMP/log"
-          git archive "$GITHUB_SHA" AndroidManifest.xml native res src LICENSE docs/LICENSE_CC0.txt docs/THIRD_PARTY_LICENSES.txt build_v20261214T050722Z.sh | tar -x -C "$RUNNER_TEMP/release"
+          git archive --format=zip --output="$RUNNER_TEMP/TemporalFractions_release_v$(date -u +%Y%m%dT%H%M%SZ).zip" "$GITHUB_SHA" AndroidManifest.xml native res src LICENSE docs/LICENSE_CC0.txt docs/THIRD_PARTY_LICENSES.txt build_v20261214T050722Z.sh
+          unzip -q "$RUNNER_TEMP"/TemporalFractions_release_v*.zip -d "$RUNNER_TEMP/release"
           echo "TF_APK_DIR=$RUNNER_TEMP/apk" >> "$GITHUB_ENV"
           echo "TF_LOG_DIR=$RUNNER_TEMP/log" >> "$GITHUB_ENV"
           echo "TF_SOURCE_REVISION=$GITHUB_SHA" >> "$GITHUB_ENV"

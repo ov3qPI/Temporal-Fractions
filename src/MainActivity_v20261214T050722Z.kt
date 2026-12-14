@@ -83,7 +83,54 @@ spaced(root,text("Countdown begins when Start is pressed.",11f,false,subdued),6)
 private fun modal(title:String,fill:(Dialog,LinearLayout)->Unit):Dialog{val dialog=Dialog(this);val panel=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;background=shape(Color.BLACK,Color.RED);setPadding(dp(17),dp(14),dp(17),dp(16))};panel.addView(text(title,19f,true,Color.RED).apply{maxLines=2;ellipsize=android.text.TextUtils.TruncateAt.END;setPadding(dp(3),dp(2),dp(3),dp(8))});fill(dialog,panel);dialog.setContentView(panel);dialog.window?.setBackgroundDrawableResource(android.R.color.transparent);dialog.show();dialog.window?.setLayout((resources.displayMetrics.widthPixels-dp(44)).coerceAtLeast(dp(210)),WindowManager.LayoutParams.WRAP_CONTENT);return dialog}
 private fun modalItem(title:String,action:()->Unit):TextView=text(title,15f,true,Color.RED).apply{gravity=Gravity.CENTER_VERTICAL;minHeight=dp(48);setPadding(dp(14),dp(10),dp(14),dp(10));background=shape(Color.BLACK,Color.RED);isClickable=true;isFocusable=true;setOnClickListener{action()}}
 private fun testAudio(){captureName();if(uri.isEmpty()){note("Select an audio file first");return};try{val i=Intent(this,PlaybackService::class.java).setAction("PREVIEW").putExtra("uri",uri).putExtra("file",file).putExtra("name",name.ifBlank{"Audio test"});startForegroundService(i);note("Audio test started; STOP AUDIO to end it")}catch(ex:Exception){AudioDiagnostics.event(this,"Audio test could not launch: ${ex.javaClass.simpleName}: ${ex.message}");note("Could not start audio test: ${ex.message}")}}
-private fun showDiagnostics(){val runs=TimerStore(this).use{it.activeRuns()};val report=buildString{append("Temporal Fractions diagnostics\nActivity version: ").append(SOURCE_ID).append("\nExact alarm permission: ").append(TimerScheduler.authorized(this@MainActivity)).append("\nActive timers: ").append(runs.size).append('\n');runs.forEach{append(it.name).append(" @ ").append(TimeMath.fireTimestamp(it.deadlineWall)).append(" Local · ").append(it.state).append(" · ").append(it.detail).append('\n')};append("\n").append(AudioDiagnostics.report(this@MainActivity))};modal("Diagnostics"){dialog,panel->val scroll=ScrollView(this).apply{setBackgroundColor(Color.BLACK);addView(text(report,12f,false,Color.RED).apply{setTextIsSelectable(true)})};spaced(panel,scroll,8);scroll.layoutParams=LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(310)).apply{topMargin=dp(8)};spaced(panel,group(smallButton("COPY"){val cb=getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager;cb.setPrimaryClip(ClipData.newPlainText("Temporal Fractions diagnostics",report));dialog.dismiss();note("Diagnostics copied")},smallButton("CLOSE"){dialog.dismiss()}),12)}}
+@Suppress("DEPRECATION")
+private fun diagnosticsReport(): String {
+    val info = packageManager.getPackageInfo(packageName, 0)
+    val runs = TimerStore(this).use { it.activeRuns() }
+    return buildString {
+        append("Temporal Fractions diagnostics\n")
+        append("Application ID: ").append(packageName).append('\n')
+        append("Version: ").append(info.versionName).append('\n')
+        append("versionCode: ").append(info.longVersionCode).append('\n')
+        append("Source revision: ").append(BuildInfo.SOURCE_REVISION).append('\n')
+        append("Current UTC: ").append(java.time.Instant.now()).append('\n')
+        append("Activity source: ").append(SOURCE_ID).append('\n')
+        append("Exact alarm permission: ").append(TimerScheduler.authorized(this@MainActivity)).append('\n')
+        append("Active timers: ").append(runs.size).append('\n')
+        for (run in runs) {
+            val remaining = TimerScheduler.remaining(this@MainActivity, run)
+            append("Run ").append(run.id).append(" · ").append(run.state)
+                .append(" · generation ").append(run.generation)
+                .append(" · boot ").append(run.bootCount)
+                .append(" · remaining ms ").append(remaining?.toString() ?: "uncertain")
+                .append(" · ").append(run.detail).append('\n')
+            append(run.name).append(" @ ").append(TimeMath.fireTimestamp(run.deadlineWall)).append(" Local\n")
+        }
+        append('\n').append(AudioDiagnostics.report(this@MainActivity))
+    }
+}
+private fun showDiagnostics() {
+    modal("Diagnostics") { dialog, panel ->
+        val display = text(diagnosticsReport(), 12f, false, Color.RED).apply { setTextIsSelectable(true) }
+        val scroll = ScrollView(this).apply { setBackgroundColor(Color.BLACK); addView(display) }
+        spaced(panel, scroll, 8)
+        scroll.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(310)).apply { topMargin = dp(8) }
+        val refresh = object : Runnable {
+            override fun run() {
+                if (!dialog.isShowing) return
+                display.text = diagnosticsReport()
+                handler.postDelayed(this, 1000)
+            }
+        }
+        dialog.setOnDismissListener { handler.removeCallbacks(refresh) }
+        handler.postDelayed(refresh, 1000)
+        spaced(panel, group(smallButton("COPY") {
+            val cb = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cb.setPrimaryClip(ClipData.newPlainText("Temporal Fractions diagnostics", diagnosticsReport()))
+            note("Diagnostics copied")
+        }, smallButton("CLOSE") { dialog.dismiss() }), 12)
+    }
+}
 private fun presetMenu(p:Preset){modal(p.name){dialog,panel->spaced(panel,modalItem("DUPLICATE PRESET"){dialog.dismiss();TimerStore(this).use{it.savePreset(p.copy(id=0L,name="${p.name} copy"))};render()},8);spaced(panel,modalItem("DELETE PRESET"){dialog.dismiss();confirmDelete(p)},8)}}
 private fun confirmDelete(p:Preset){modal("Delete ${p.name}?"){dialog,panel->spaced(panel,text("Running countdowns will not be canceled.",13f,false,Color.RED),5);spaced(panel,group(smallButton("CANCEL"){dialog.dismiss()},smallButton("DELETE"){dialog.dismiss();TimerStore(this).use{it.deletePreset(p.id)};render()}),15)}}
 private fun updateRuns(){val container=activeContainer?:return;TimerStore(this).use{store->val runs=store.activeRuns();if(runs.isEmpty()){if(container.childCount>0)render();return@use};container.removeAllViews();runs.forEach{r->val remain=TimerScheduler.remaining(this,r);val seconds=maxOf(0L,(remain?:0L)/1000L);val panel=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;background=shape(surface,Color.RED);setPadding(dp(12),dp(10),dp(9),dp(10))};val info=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL};info.addView(text(r.name,14f,true).apply{maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END});info.addView(text(if(remain==null)"Time uncertain" else "${seconds/86400}d ${seconds/3600%24}h ${seconds/60%60}m ${seconds%60}s",21f,true,accent));if(r.state!="armed")info.addView(text(r.detail,12f,true,accent));info.addView(text("${TimeMath.names[r.period]} · ${TimeMath.fraction(r.radix,r.level)}",11f,false,subdued));info.addView(text(if(remain==null)"Deadline not verified" else "@ ${TimeMath.fireTimestamp(r.deadlineWall)} Local",12f,true,accent).apply{setSingleLine(true);setAutoSizeTextTypeUniformWithConfiguration(9,12,1,android.util.TypedValue.COMPLEX_UNIT_SP)});panel.addView(info,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f));panel.addView(smallButton("CANCEL"){TimerScheduler.cancel(this,r);render()},LinearLayout.LayoutParams(dp(70),dp(36)).apply{leftMargin=dp(8)});spaced(container,panel,8)}}}

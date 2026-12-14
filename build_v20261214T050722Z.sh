@@ -2,6 +2,7 @@
 set +x
 set -Eeuo pipefail
 umask 077
+export LC_ALL=C
 SCRIPT_ID=TemporalFractions_build_v20261214T050722Z
 PROJECT="$(cd "${1:?source directory required}" && pwd)"
 MODE="${2:-focused}"
@@ -26,7 +27,6 @@ cleanup(){ rc=$?; trap - EXIT; [[ -z "$TEMP_APK" ]] || rm -f -- "$TEMP_APK"; rm 
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-LOG="$LOGDIR/TemporalFractions_build_v${STAMP}_pid$$.log"
 # The caller (launcher or Actions) captures complete output synchronously.
 # Do not tee twice or use an asynchronous process substitution.
 printf "%s\nTest mode: %s\nVersion code: %s\n" "$SCRIPT_ID" "$MODE" "$VERSION_CODE"
@@ -44,6 +44,8 @@ if [[ -z "$JAR" ]]; then
     done
 fi
 [[ -s "$JAR" ]] || fail "Android platform android.jar unavailable; prepare API 35 or newer"
+ALIGN_HELP="$(zipalign -h 2>&1 || true)"
+[[ "$ALIGN_HELP" == *"-P"* ]] || fail "zipalign lacks required page-alignment support; install contemporary Android build tools"
 unzip -tqq "$JAR" || fail "Android SDK jar integrity check failed"
 JDK="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
 [[ -f "$JDK/include/jni.h" && -f "$JDK/include/linux/jni_md.h" ]] || fail "JDK JNI headers unavailable"
@@ -108,6 +110,8 @@ case "$MODE" in
         [[ -f "$PROJECT/tests/countdown_reconciliation_tests.rs" && -f "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" ]] || fail "Test sources missing"
         rustc --edition=2021 --test "$PROJECT/tests/countdown_reconciliation_tests.rs" -o "$WORK/countdown_tests"
         "$WORK/countdown_tests"
+        rustc --edition=2021 --test "$PROJECT/tests/countdown_jni_tests.rs" -o "$WORK/countdown_jni_tests"
+        "$WORK/countdown_jni_tests"
         "${KOTLINC[@]}" "$PROJECT/src/TimeMath_v20261104T222055Z.kt" "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" -include-runtime -d "$WORK/math-test.jar"
         java -cp "$WORK/math-test.jar" "$ID.FractionMathTest"
         printf "Tests passed: %s (all currently available automated suites)\n" "$MODE" ;;
@@ -144,7 +148,7 @@ cat "$WORK/signature.txt"
 grep -Fiq "certificate SHA-256 digest: $CERT_SHA" "$WORK/signature.txt" || fail "Final APK signer mismatch"
 zipalign -c -P 16 4 "$WORK/signed.apk"
 badging="$(aapt2 dump badging "$WORK/signed.apk")"
-printf "%s\n" "$badging" | grep -F "package: name='$ID' versionCode='$VERSION_CODE'" >/dev/null || fail "Final APK identity/version mismatch"
+printf "%s\n" "$badging" | grep -F "package: name='$ID' versionCode='$VERSION_CODE' versionName='$STAMP'" >/dev/null || fail "Final APK identity/version mismatch"
 for lib in libtemporalwavpack.so libtemporalcountdown.so; do unzip -p "$WORK/signed.apk" "lib/arm64-v8a/$lib" > "$WORK/verified-$lib"; cmp -s "$WORK/verified-$lib" "$WORK/lib/arm64-v8a/$lib" || fail "Native library missing or changed: $lib"; done
 APK="$OUT/TemporalFractions_v${STAMP}_pid$$.apk"
 TEMP_APK="$(mktemp "$OUT/.TemporalFractions.XXXXXXXX")"

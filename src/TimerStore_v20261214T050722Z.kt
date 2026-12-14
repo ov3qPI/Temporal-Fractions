@@ -39,7 +39,7 @@ fun reconcileRun(previous: TimerRun, next: TimerRun): Boolean {
     return writableDatabase.update("runs", values, "id=? AND generation=? AND state=?",
         arrayOf(previous.id.toString(), previous.generation.toString(), previous.state)) == 1
 }
-fun fire(id:Long,generation:Long):TimerRun? {val db=writableDatabase;db.beginTransaction();try {val r=getRun(id);if(r==null||r.state!="armed"||r.generation!=generation){db.setTransactionSuccessful();return null};val v=ContentValues().apply {put("state","fired");put("detail","Triggered")};val ok=db.update("runs",v,"id=? AND generation=? AND state='armed'",arrayOf(id.toString(),generation.toString()));db.setTransactionSuccessful();return if(ok==1)r else null} finally {db.endTransaction()}}
+fun fire(id:Long,generation:Long):TimerRun? {val db=writableDatabase;db.beginTransaction();try {val r=getRun(id);if(r==null||r.state !in setOf("armed","awaiting_schedule")||r.generation!=generation){db.setTransactionSuccessful();return null};val v=ContentValues().apply {put("state","fired");put("detail","Triggered")};val ok=db.update("runs",v,"id=? AND generation=? AND state=?",arrayOf(id.toString(),generation.toString(),r.state));db.setTransactionSuccessful();return if(ok==1)r else null} finally {db.endTransaction()}}
 fun cancel(id: Long): Boolean {
     val current = getRun(id) ?: return false
     if (current.state !in setOf("armed", "awaiting_permission", "awaiting_schedule", "awaiting_clock")) return false

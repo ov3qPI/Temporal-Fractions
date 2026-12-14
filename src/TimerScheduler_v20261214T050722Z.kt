@@ -90,7 +90,8 @@ object TimerScheduler {
     private fun reconcile(c: Context, r: TimerRun, event: Int, delivered: Long = -1,
         fromBoot: Boolean = false): TimerRun? {
         if (r.state !in recoverable) return null
-        if (event == ALARM && (r.state != "armed" || r.generation != delivered)) return null
+        // A matching callback proves installation even if the process died before recording armed.
+        if (event == ALARM && (r.state !in setOf("armed", "awaiting_schedule") || r.generation != delivered)) return null
         val now = clock(c)
         val bootRelation = continuity(r, now, fromBoot)
         val allowed = authorized(c)
