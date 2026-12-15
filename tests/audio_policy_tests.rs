@@ -65,3 +65,16 @@ fn stop_identity_includes_both_uuid_halves_and_generation() {
     assert!(!same_session(5,7,5,7,3,2,true));
     assert!(!same_session(5,7,5,7,2,2,false));
 }
+
+#[test]
+fn preparation_expiry_and_cancel_take_precedence_over_ready() {
+    let deadline = preparation_deadline(1000, 15000);
+    assert_eq!(deadline, 16000);
+    assert_eq!(preparation_state(15999,deadline,false,false),0);
+    assert_eq!(preparation_state(15999,deadline,false,true),1);
+    assert_eq!(preparation_state(16000,deadline,false,true),2);
+    assert_eq!(preparation_state(17000,deadline,true,true),3);
+    assert_eq!(preparation_state(0,-1,false,true),3);
+    assert_eq!(preparation_deadline(i64::MAX,1),-1);
+    assert_eq!(preparation_deadline(0,0),-1);
+}

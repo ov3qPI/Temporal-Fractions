@@ -8,25 +8,49 @@ import android.os.PowerManager
 import android.os.SystemClock
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
-class WavPackStreamer(private val context:Context,private val uri:String,private val restricted:Boolean,private val started:(AudioTrack)->Unit,private val finished:(String)->Unit,private val log:(String)->Unit={AudioDiagnostics.event(context,it)}){
-companion object {const val SOURCE_ID="WavPackStreamer_v20261214T230130Z"}
+internal class WavPackStreamer(private val context:Context,private val uri:String,private val restricted:Boolean,private val started:(AudioTrack)->Unit,private val finished:(String)->Unit,private val log:(String)->Unit={AudioDiagnostics.event(context,it)},
+private val preparation:PreparationControl=PreparationControl(),
+private val waitForAcceptance:Boolean=false,
+private val stage:(String)->Unit={}){
+private val prepared=AtomicBoolean(false)
+internal fun acceptPreparation():Boolean{
+    if(stopping.get()||preparation.state(true)!=1)return false
+    prepared.set(true)
+    return true
+}
+internal fun preparationAccepted()=prepared.get()
+companion object {const val SOURCE_ID="WavPackStreamer_v20261215T015200Z"}
 private val stopping=AtomicBoolean(false)
 private val authorized=AtomicBoolean(!restricted)
 fun authorize(){authorized.set(true)}
 @Volatile var track:AudioTrack?=null
 @Volatile private var worker:Thread?=null
 @Volatile private var cleanupOk=false
-internal fun workerAlive():Boolean=worker?.isAlive==true
-internal fun stopAndAwait(timeoutMs:Long):Boolean{stop();val t=worker?:return true;if(t!==Thread.currentThread())try{t.join(timeoutMs)}catch(_:InterruptedException){Thread.currentThread().interrupt();return false};return !t.isAlive&&cleanupOk}
+internal fun workerAlive():Boolean=worker?.isAlive==true||preparation.cancellationPending()
+internal fun cleanupSucceeded():Boolean=!workerAlive()&&cleanupOk
+internal fun stopAndAwait(timeoutMs:Long):Boolean{stop();val t=worker?:return true;if(t!==Thread.currentThread())try{t.join(timeoutMs)}catch(_:InterruptedException){Thread.currentThread().interrupt();return false};return cleanupSucceeded()}
 fun start(){worker=Thread({stream()},"temporal-wavpack-stream").also{it.start()}}
-fun stop(){stopping.set(true);worker?.interrupt();val a=track;try{a?.setVolume(0f)}catch(_:Exception){};try{a?.pause()}catch(_:Exception){};try{a?.flush()}catch(_:Exception){}}
+fun stop(){
+    stopping.set(true)
+    if(!prepared.get()){preparation.cancel(worker);return}
+    worker?.interrupt()
+    val a=track
+    try{a?.setVolume(0f)}catch(_:Exception){}
+    try{a?.pause()}catch(_:Exception){}
+    try{a?.flush()}catch(_:Exception){}
+}
 private fun stream(){var outcome="Completed";var handle=0L;var output:AudioTrack?=null;var wake:PowerManager.WakeLock?=null
 try {
 if(stopping.get()){outcome="Stopped";return}
-val power=context.getSystemService(Context.POWER_SERVICE) as PowerManager
-wake=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"TemporalFractions:WavPack");wake.acquire()
-context.contentResolver.openFileDescriptor(Uri.parse(uri),"r")?.use {pfd->
+preparation.check()
+stage("document")
+preparation.check()
+context.contentResolver.openFileDescriptor(Uri.parse(uri),"r",preparation.signal)?.use {pfd->
+preparation.check()
+stage("decoder")
+preparation.check()
 handle=WavPackNative.nativeOpen(pfd.fd)
+preparation.check()
 val info=WavPackNative.nativeInfo(handle)?:throw IOException("Invalid WavPack header")
 if(info.size<3||info[0] !in 8000..192000||info[1] !in 1..2)throw IOException("WavPack supports 8–192 kHz mono/stereo")
 val rate=info[0];val channels=info[1];val mask=if(channels==1)AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
@@ -34,17 +58,30 @@ val min=AudioTrack.getMinBufferSize(rate,mask,AudioFormat.ENCODING_PCM_FLOAT)
 if(min<=0)throw IOException("Floating-point PCM unsupported")
 val attrs=AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
 val format=AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setSampleRate(rate).setChannelMask(mask).build()
+preparation.check()
 output=AudioTrack(attrs,format,maxOf(min*2,rate*channels*2),AudioTrack.MODE_STREAM,AudioManagerCompat.SESSION_GENERATE)
 val a=output
 if(a.state!=AudioTrack.STATE_INITIALIZED)throw IOException("Could not initialize AudioTrack")
-track=a
 if(restricted){a.setVolume(0f);val pref=OutputRouteGuard.preferred(context);if(pref!=null){val accepted=a.setPreferredDevice(pref);log("WavPack AudioTrack preferred=${pref.productName} type=${pref.type} accepted=$accepted")}else log("WavPack AudioTrack: no preferred eligible device")}
 if(stopping.get()){outcome="Stopped";return@use}
+preparation.check()
 if(restricted&&OutputRouteGuard.prereq(context,restricted)!=null)throw IOException("External audio route vanished")
 a.play()
 if(a.playState!=AudioTrack.PLAYSTATE_PLAYING)throw IOException("AudioTrack did not begin")
+preparation.check()
+track=a
 log("WavPack AudioTrack playState=${a.playState}, sampleRate=$rate, channels=$channels")
+if(!waitForAcceptance&&!acceptPreparation())throw IOException("Media preparation timed out or canceled")
 started(a)
+// No PCM, not even the route primer, is submitted before the owning service
+// accepts the prepared track. A late native return cannot initiate sound.
+while(!prepared.get()&&!stopping.get()){
+    preparation.check()
+    SystemClock.sleep(20)
+}
+if(stopping.get()){outcome="Stopped";return@use}
+val power=context.getSystemService(Context.POWER_SERVICE) as PowerManager
+wake=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"TemporalFractions:WavPack");wake.acquire()
 var primerSamples=0L
 if(restricted){val silence=FloatArray(1024*channels);while(!stopping.get()&&!authorized.get()){val wrote=a.write(silence,0,silence.size,AudioTrack.WRITE_BLOCKING);if(wrote<0)throw IOException("AudioTrack route-primer failed: $wrote");if(wrote==0)SystemClock.sleep(20) else primerSamples=Math.addExact(primerSamples,wrote.toLong())}}
 val buffer=FloatArray(4096*channels)

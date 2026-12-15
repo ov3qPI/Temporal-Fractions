@@ -15,7 +15,7 @@ import java.util.UUID
 // publishes the Home-screen state. All ownership changes occur on the main looper.
 open class PlaybackService:Service() {
 companion object {
-    const val SOURCE_ID="PlaybackService_v20261214T230130Z"
+    const val SOURCE_ID="PlaybackService_v20261215T015200Z"
     const val CHANNEL="temporal_playback"
     @Volatile var playing=false
         private set
@@ -23,6 +23,21 @@ companion object {
         private set
     private var owner:PlaybackService?=null
     private val retiring=mutableListOf<WavPackStreamer>()
+    private val reaper=Handler(Looper.getMainLooper())
+    private fun retirePreparation(w:WavPackStreamer,log:(String)->Unit,reportRelease:Boolean){
+        retiring.add(w)
+        val task=object:Runnable{
+            override fun run(){
+                if(w.workerAlive()){reaper.postDelayed(this,50);return}
+                retiring.remove(w)
+                if(reportRelease){
+                    if(w.cleanupSucceeded())log("Playback RELEASE wavpack-worker")
+                    else log("Playback CLEANUP_FAILED wavpack-worker")
+                }
+            }
+        }
+        reaper.post(task)
+    }
 }
 internal open val isolated=false
 internal open val notificationId=8317
@@ -34,6 +49,12 @@ internal open fun restricted()=OutputRouteGuard.enabled(this)
 internal open fun routeEligible(obj:Any)=OutputRouteGuard.routed(obj)
 internal open fun event(message:String)=AudioDiagnostics.event(this,message)
 internal open fun onReleased() {}
+internal open val preparationBudget=PREPARATION_TIMEOUT_MS
+internal open fun preparationStage(stage:String) {}
+internal open fun preparationLogger(): (String)->Unit {
+    val context=applicationContext
+    return { message->AudioDiagnostics.event(context,message) }
+}
 private val main=Handler(Looper.getMainLooper())
 private val instance=UUID.randomUUID()
 private var active=false
@@ -57,6 +78,9 @@ private var stopAction:PendingIntent?=null
 private var routeObject:AudioRouting?=null
 private var routeListener:AudioRouting.OnRoutingChangedListener?=null
 private var foreground=false
+private var preparation:PreparationControl?=null
+private var preparationTask:PreparationTask<MediaPlayer>?=null
+private var preparationWake:PowerManager.WakeLock?=null
 private fun key()="$instance:$generation"
 private fun stopMatches(raw:String?):Boolean{
     val value=raw?:return false
@@ -168,8 +192,7 @@ override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int{
     }
     val preemptedClean=if(previous!=null&&previous!==this)previous.release("Interrupted by higher-priority playback",true) else true
     val clean=release("Interrupted by another timer",false)
-    retiring.removeAll{!it.workerAlive()}
-    if(!preemptedClean||!clean||retiring.isNotEmpty()){
+    if(!preemptedClean||!clean){
         if(r!=null)openStore().use{it.updateRun(runId,"failed","Prior playback cleanup incomplete; replacement withheld")}
         audit("REPLACEMENT_WITHHELD")
         stopForeground(STOP_FOREGROUND_REMOVE);foreground=false;stopSelf()
@@ -181,6 +204,8 @@ override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int{
     restrict=restricted()
     checked=false;seeking=false;checkCount=0
     val token=++generation
+    val control=PreparationControl(preparationBudget)
+    preparation=control
     publish(true,display)
     audit("BEGIN run=$currentRun generation=$token key=${key()} restricted=$restrict")
     event("$action started, name=$display, file=$sourceName, restricted=$restrict; ${AudioDiagnostics.routes(this).replace("\n"," | ")}")
@@ -189,6 +214,12 @@ override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int{
         startForeground(notificationId,notification("Preparing $display"))
         foreground=true
         audit("ACQUIRE foreground")
+        val power=getSystemService(Context.POWER_SERVICE) as PowerManager
+        val wake=power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"TemporalFractions:Preparation")
+        // A timed wake lock lets the elapsed-realtime watchdog run with the screen off.
+        wake.acquire(preparationBudget+1000L)
+        preparationWake=wake
+        audit("ACQUIRE preparation-wake")
         playbackState(false)
         val problem=OutputRouteGuard.prereq(this,restrict)
         if(problem!=null){finish("Audio blocked: $problem");return START_NOT_STICKY}
@@ -204,40 +235,100 @@ override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int{
             focusGranted=true
             audit("ACQUIRE audio-focus")
         }else audit("FOCUS_NOT_REQUESTED")
+        beginPreparation(token,source,sourceName,attrs,control)
+        watchPreparation(token,control)
+    }catch(ex:Exception){finish("Playback error: ${ex.message}")}
+    catch(ex:LinkageError){finish("Native decoder unavailable: ${ex.message}")}
+    return START_NOT_STICKY
+}
+// Wait for a canceled predecessor to retire without blocking the service
+// looper or queueing more workers. The new session has its own deadline.
+private fun beginPreparation(token:Long,source:String,sourceName:String,attrs:AudioAttributes,control:PreparationControl){
+    if(!current(token)||preparation!==control)return
+    if(control.state()!=0){finish("Playback error: media preparation timed out");return}
+    if(MediaPreparation.playback.busy()||retiring.isNotEmpty()){
+        main.postDelayed({beginPreparation(token,source,sourceName,attrs,control)},50)
+        return
+    }
+    try{
+        val log=preparationLogger()
         if(sourceName.lowercase(Locale.ROOT).endsWith(".wv")){
-            val w=WavPackStreamer(this,source,restrict,{track->main.post{
-                if(current(token)){
-                    try{watchRoute(track,token);startChecks(token);started()}
-                    catch(ex:Exception){finish("Playback error: ${ex.message}")}
+            val w=WavPackStreamer(applicationContext,source,restrict,{track->main.post{
+                if(current(token)&&preparation===control){
+                    try{
+                        val streamer=checkNotNull(wavpack)
+                        if(!streamer.acceptPreparation()){
+                            finish("Playback error: media preparation timed out")
+                        }else{
+                            preparation=null
+                            watchRoute(track,token);startChecks(token);started();releasePreparationWake()
+                        }
+                    }catch(ex:Exception){finish("Playback error: ${ex.message}")}
                 }
-            }},{outcome->main.post{backendFinished(token,outcome)}},{message->event(message)})
+            }},{outcome->main.post{backendFinished(token,outcome)}},log,control,true,::preparationStage)
             wavpack=w
             audit("ACQUIRE wavpack-worker")
             w.start()
         }else{
-            val p=MediaPlayer()
-            player=p
-            audit("ACQUIRE media-player")
-            p.setAudioAttributes(attrs);p.setWakeMode(this,PowerManager.PARTIAL_WAKE_LOCK)
-            p.setVolume(if(restrict)0f else 1f,if(restrict)0f else 1f)
-            if(restrict)audit("MUTED")
-            p.setDataSource(this,Uri.parse(source));p.isLooping=restrict
-            p.setOnPreparedListener{
-                if(current(token)&&player===p)try{
-                    if(restrict)OutputRouteGuard.preferred(this)?.let{p.setPreferredDevice(it)}
-                    p.start()
-                    event("MediaPlayer start called, isPlaying=${p.isPlaying}, restricted=$restrict; ${OutputRouteGuard.routeDetails(p)}")
-                    main.postDelayed({if(current(token)&&player===p)event("MediaPlayer after 800ms: isPlaying=${p.isPlaying}; ${OutputRouteGuard.routeDetails(p)}")},800)
-                    watchRoute(p,token);startChecks(token);started()
-                }catch(ex:Exception){finish("Playback error: ${ex.message}")}
-            }
-            p.setOnCompletionListener{backendFinished(token,"Completed")}
-            p.setOnErrorListener{_,what,extra->backendFinished(token,"Media error $what/$extra");true}
-            event("MediaPlayer prepareAsync starting");p.prepareAsync()
+            val context=applicationContext
+            val restricted=restrict
+            val stage=::preparationStage
+            preparationTask=checkNotNull(MediaPreparation.playback.start(control,
+                {guard->MediaPreparation.preparePlayer(context,Uri.parse(source),guard,{p->
+                    p.setAudioAttributes(attrs)
+                    p.setWakeMode(context,PowerManager.PARTIAL_WAKE_LOCK)
+                    p.setVolume(if(restricted)0f else 1f,if(restricted)0f else 1f)
+                },stage)},
+                {p->p.release()},
+                {result->
+                    val p=result.value
+                    if(!current(token)||preparation!==control){
+                        p?.release()
+                    }else if(p!=null){
+                        preparationTask=null
+                        // Lane delivery is serialized with stop/replacement on main.
+                        // Assign ownership before any fallible post-prepare operation.
+                        player=p
+                        audit("ACQUIRE media-player")
+                        if(control.state(true)!=1){
+                            finish("Playback error: media preparation timed out")
+                        }else{
+                            preparation=null
+                            try{
+                                p.isLooping=restricted
+                                if(restricted)audit("MUTED")
+                                p.setOnCompletionListener{backendFinished(token,"Completed")}
+                                p.setOnErrorListener{_,what,extra->backendFinished(token,"Media error $what/$extra");true}
+                                if(restricted)OutputRouteGuard.preferred(this)?.let{p.setPreferredDevice(it)}
+                                p.start()
+                                event("MediaPlayer start called, isPlaying=${p.isPlaying}, restricted=$restrict; ${OutputRouteGuard.routeDetails(p)}")
+                                main.postDelayed({if(current(token)&&player===p)event("MediaPlayer after 800ms: isPlaying=${p.isPlaying}; ${OutputRouteGuard.routeDetails(p)}")},800)
+                                watchRoute(p,token);startChecks(token);started();releasePreparationWake()
+                            }catch(ex:Exception){finish("Playback error: ${ex.message}")}
+                        }
+                    }else{
+                        preparationTask=null
+                        finish("Playback error: ${result.failure?.message?:"Media preparation failed"}")
+                    }
+                },
+                {clean->log(if(clean)"Playback RELEASE preparation-slot" else "Playback CLEANUP_FAILED preparation-slot")}))
+            audit("ACQUIRE preparation-slot")
         }
     }catch(ex:Exception){finish("Playback error: ${ex.message}")}
     catch(ex:LinkageError){finish("Native decoder unavailable: ${ex.message}")}
-    return START_NOT_STICKY
+}
+private fun releasePreparationWake(){
+    val wake=preparationWake?:return
+    if(wake.isHeld)wake.release()
+    preparationWake=null
+    audit("RELEASE preparation-wake")
+}
+private fun watchPreparation(token:Long,control:PreparationControl){
+    if(!current(token)||preparation!==control)return
+    if(control.state()!=0){
+        audit("PREPARATION_TIMEOUT")
+        finish("Playback error: media preparation timed out")
+    }else main.postDelayed({watchPreparation(token,control)},50)
 }
 private fun started(){
     if(!restrict){
@@ -309,10 +400,15 @@ private fun release(reason:String,terminate:Boolean):Boolean{
     currentRun=-1;generation++;publish(false)
     if(owner===this)owner=null
     main.removeCallbacksAndMessages(null)
+    val pending=preparation
+    preparation=null
+    preparationTask?.cancel()
+    preparationTask=null
     var clean=true
     fun cleanup(label:String,body:()->Unit){
         try{body();audit("RELEASE $label")}catch(ex:Exception){clean=false;audit("CLEANUP_FAILED $label: ${ex.message}")}
     }
+    if(preparationWake!=null)try{releasePreparationWake()}catch(ex:Exception){clean=false;audit("CLEANUP_FAILED preparation-wake: ${ex.message}")}
     if(checkTask!=null){checkTask=null;audit("RELEASE route-check")}
     deviceCallback?.let{cb->cleanup("device-callback"){audio?.unregisterAudioDeviceCallback(cb)}}
     deviceCallback=null
@@ -326,8 +422,19 @@ private fun release(reason:String,terminate:Boolean):Boolean{
     routeObject=null;routeListener=null
     val w=wavpack;wavpack=null
     if(w!=null){
-        if(w.stopAndAwait(1000)){audit("RELEASE wavpack-worker")}
-        else{clean=false;if(w.workerAlive())retiring.add(w);audit("CLEANUP_FAILED wavpack-worker")}
+        if(pending!=null&&!w.preparationAccepted()){
+            w.stop()
+            if(w.cleanupSucceeded())audit("RELEASE wavpack-worker")
+            else if(w.workerAlive()){
+                audit("PREPARATION_CLEANUP_PENDING wavpack-worker")
+                retirePreparation(w,preparationLogger(),true)
+            }else{clean=false;audit("CLEANUP_FAILED wavpack-worker")}
+        }else if(w.stopAndAwait(1000)){audit("RELEASE wavpack-worker")}
+        else{
+            clean=false
+            if(w.workerAlive())retirePreparation(w,preparationLogger(),false)
+            audit("CLEANUP_FAILED wavpack-worker")
+        }
     }
     val p=player;player=null
     if(p!=null)cleanup("media-player"){

@@ -2,25 +2,23 @@ package cc0.temporalfractions.a0he7vjet48
 import android.Manifest
 import android.app.*
 import android.content.*
-import android.database.Cursor
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.*
-import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.*
 import android.widget.*
-import java.util.Locale
 class MainActivity:Activity(){
-companion object {const val SOURCE_ID="MainActivity_v20261214T193500Z";const val REQUEST_FILE=301}
+companion object {const val SOURCE_ID="MainActivity_v20261215T015200Z";const val REQUEST_FILE=301}
 private val accent=Color.RED
 private val subdued=Color.RED
 private val surface=Color.BLACK
 private var period=0;private var radix=2;private var level=4
 private var name="";private var uri="";private var file="";private var editId=0L;private var longest=false
 private var editor=false
+private val selectionValidation=SelectionValidation()
 private var nameField:EditText?=null
 private var durationView:TextView?=null
 private var fractionView:TextView?=null
@@ -40,14 +38,15 @@ private fun section(parent:LinearLayout,heading:String){spaced(parent,text(headi
 private fun note(message:String){Toast.makeText(this,message,Toast.LENGTH_LONG).show()}
 private fun captureName(){nameField?.let{name=it.text.toString()}}
 private fun currentPreset():Preset=Preset(editId,name.trim().ifBlank{"${TimeMath.names[period]} ${TimeMath.fraction(radix,level)}"},period,radix,level,uri,file)
-private fun clearEditor(){period=0;radix=2;level=4;name="";uri="";file="";editId=0L;nameField=null}
+private fun clearEditor(){selectionValidation.cancel();period=0;radix=2;level=4;name="";uri="";file="";editId=0L;nameField=null}
 private fun openNew(){clearEditor();editorScrollY=0;editor=true;render()}
-private fun openEdit(p:Preset){editId=p.id;name=p.name;period=p.period;radix=p.radix;level=p.level;uri=p.uri;file=p.file;editorScrollY=0;editor=true;render()}
-private fun home(){captureName();editor=false;nameField=null;render()}
+private fun openEdit(p:Preset){selectionValidation.cancel();editId=p.id;name=p.name;period=p.period;radix=p.radix;level=p.level;uri=p.uri;file=p.file;editorScrollY=0;editor=true;render()}
+private fun home(){selectionValidation.cancel();captureName();editor=false;nameField=null;render()}
 @Suppress("DEPRECATION")
 override fun onCreate(state:Bundle?){super.onCreate(state);window.statusBarColor=Color.BLACK;window.navigationBarColor=Color.BLACK;if(state!=null){editor=state.getBoolean("editor");period=state.getInt("period");radix=state.getInt("radix",2);level=state.getInt("level",4);name=state.getString("name")?:"";uri=state.getString("uri")?:"";file=state.getString("file")?:"";editId=state.getLong("editId");longest=state.getBoolean("longest");editorScrollY=state.getInt("editorScrollY")};if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED)requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS),12);render()}
 override fun onResume(){super.onResume();TimerScheduler.restore(this);render();handler.removeCallbacks(ticker);handler.post(ticker)}
 override fun onPause(){handler.removeCallbacks(ticker);captureName();super.onPause()}
+override fun onDestroy(){selectionValidation.cancel();super.onDestroy()}
 override fun onSaveInstanceState(out:Bundle){captureName();out.putBoolean("editor",editor);out.putInt("period",period);out.putInt("radix",radix);out.putInt("level",level);out.putString("name",name);out.putString("uri",uri);out.putString("file",file);out.putLong("editId",editId);out.putBoolean("longest",longest);out.putInt("editorScrollY",editorScroll?.scrollY?:editorScrollY);super.onSaveInstanceState(out)}
 @Suppress("DEPRECATION")
 @Deprecated("Android back callback for the standalone Activity")
@@ -76,7 +75,7 @@ val durationBar=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPa
 val rulerHeader=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL};rulerHeader.addView(text("FRACTION RULER",11f,true,subdued).apply{letterSpacing=0.06f},LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f));rulerHeader.addView(text("DRAG OR TAP",11f,false,subdued));spaced(root,rulerHeader,2)
 val ruler=RulerView(this,radix){_,n->level=n;durationView?.text=TimeMath.durationLabel(TimeMath.durationNs(period,radix,level));fractionView?.text="${TimeMath.names[period]}  ·  ${TimeMath.fraction(radix,level)}"};ruler.period=period;ruler.chosenRadix=radix;ruler.chosenLevel=level;root.addView(ruler,LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,dp(224)).apply{topMargin=dp(5)})
 val nameRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL};nameRow.addView(text("NAME",11f,true,subdued).apply{letterSpacing=0.06f},LinearLayout.LayoutParams(dp(72),LinearLayout.LayoutParams.WRAP_CONTENT));nameField=EditText(this).apply{setText(name);hint="Optional preset name";setSingleLine(true);textSize=15f;setTextColor(Color.RED);setHintTextColor(subdued);setPadding(dp(2),dp(6),dp(2),dp(6));inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES;imeOptions=android.view.inputmethod.EditorInfo.IME_ACTION_DONE};nameRow.addView(nameField!!,LinearLayout.LayoutParams(0,dp(45),1f));spaced(root,nameRow,14)
-val audioRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;background=shape(surface,Color.RED);setPadding(dp(10),dp(7),dp(8),dp(7))};val audioInfo=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL};audioInfo.addView(text("ALARM AUDIO",11f,true,subdued).apply{letterSpacing=0.04f});audioInfo.addView(text(if(file.isEmpty())"No file selected" else file,13f,false,if(file.isEmpty())subdued else Color.RED).apply{maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.MIDDLE});audioRow.addView(audioInfo,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f));audioRow.addView(smallButton(if(file.isEmpty())"CHOOSE" else "CHANGE"){chooseFile()},LinearLayout.LayoutParams(dp(83),dp(37)).apply{leftMargin=dp(7)});if(file.isNotEmpty()){audioRow.addView(smallButton("×"){captureName();uri="";file="";render()}.apply{contentDescription="Clear alarm audio"},LinearLayout.LayoutParams(dp(36),dp(37)).apply{leftMargin=dp(5)})};spaced(root,audioRow,13)
+val audioRow=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;background=shape(surface,Color.RED);setPadding(dp(10),dp(7),dp(8),dp(7))};val audioInfo=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL};audioInfo.addView(text("ALARM AUDIO",11f,true,subdued).apply{letterSpacing=0.04f});audioInfo.addView(text(if(file.isEmpty())"No file selected" else file,13f,false,if(file.isEmpty())subdued else Color.RED).apply{maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.MIDDLE});audioRow.addView(audioInfo,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f));audioRow.addView(smallButton(if(file.isEmpty())"CHOOSE" else "CHANGE"){chooseFile()},LinearLayout.LayoutParams(dp(83),dp(37)).apply{leftMargin=dp(7)});if(file.isNotEmpty()){audioRow.addView(smallButton("×"){captureName();selectionValidation.cancel();uri="";file="";render()}.apply{contentDescription="Clear alarm audio"},LinearLayout.LayoutParams(dp(36),dp(37)).apply{leftMargin=dp(5)})};spaced(root,audioRow,13)
 if(file.isNotEmpty()){val test=smallButton("▶ TEST AUDIO"){testAudio()};val stop=smallButton("STOP AUDIO"){startService(Intent(this,PlaybackService::class.java).setAction("STOP"))};spaced(root,group(test,stop),6)}
 val start=button("START TIMER",true){captureName();createRun(currentPreset())};val save=button(if(editId>0)"UPDATE PRESET" else "SAVE PRESET"){savePreset()};spaced(root,group(start,save),14)
 spaced(root,text("Countdown begins when Start is pressed.",11f,false,subdued),6)}
@@ -137,10 +136,26 @@ private fun showDiagnostics() {
 private fun presetMenu(p:Preset){modal(p.name){dialog,panel->spaced(panel,modalItem("DUPLICATE PRESET"){dialog.dismiss();TimerStore(this).use{it.savePreset(p.copy(id=0L,name="${p.name} copy"))};render()},8);spaced(panel,modalItem("DELETE PRESET"){dialog.dismiss();confirmDelete(p)},8)}}
 private fun confirmDelete(p:Preset){modal("Delete ${p.name}?"){dialog,panel->spaced(panel,text("Running countdowns will not be canceled.",13f,false,Color.RED),5);spaced(panel,group(smallButton("CANCEL"){dialog.dismiss()},smallButton("DELETE"){dialog.dismiss();TimerStore(this).use{it.deletePreset(p.id)};render()}),15)}}
 private fun updateRuns(){val container=activeContainer?:return;TimerStore(this).use{store->val runs=store.activeRuns();if(runs.isEmpty()){if(container.childCount>0)render();return@use};container.removeAllViews();runs.forEach{r->val remain=TimerScheduler.remaining(this,r);val seconds=maxOf(0L,(remain?:0L)/1000L);val panel=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;background=shape(surface,Color.RED);setPadding(dp(12),dp(10),dp(9),dp(10))};val info=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL};info.addView(text(r.name,14f,true).apply{maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END});info.addView(text(if(remain==null)"Time uncertain" else "${seconds/86400}d ${seconds/3600%24}h ${seconds/60%60}m ${seconds%60}s",21f,true,accent));if(r.state!="armed")info.addView(text(r.detail,12f,true,accent));info.addView(text("${TimeMath.names[r.period]} · ${TimeMath.fraction(r.radix,r.level)}",11f,false,subdued));info.addView(text(if(remain==null)"Deadline not verified" else "@ ${TimeMath.fireTimestamp(r.deadlineWall)} Local",12f,true,accent).apply{setSingleLine(true);setAutoSizeTextTypeUniformWithConfiguration(9,12,1,android.util.TypedValue.COMPLEX_UNIT_SP)});panel.addView(info,LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f));panel.addView(smallButton("CANCEL"){TimerScheduler.cancel(this,r);render()},LinearLayout.LayoutParams(dp(70),dp(36)).apply{leftMargin=dp(8)});spaced(container,panel,8)}}}
-private fun savePreset(){captureName();try{TimerStore(this).use{it.savePreset(currentPreset())};note("Preset saved");editor=false;nameField=null;render()}catch(ex:Exception){note("Cannot save: ${ex.message}")}}
-private fun createRun(p:Preset){if(p.uri.isEmpty()){note("Select an audio file first");return};if(!TimerScheduler.authorized(this)){note("Grant exact-alarm permission first");return};try{val boot=TimerScheduler.bootCount(this);if(boot<0){note("Cannot establish the current boot identity");return};val r=TimerStore(this).use{it.createRun(p,System.currentTimeMillis(),SystemClock.elapsedRealtime(),boot)};try{val status=TimerScheduler.arm(this,r);note(status);editor=false;nameField=null}catch(ex:Exception){note("Alarm recovery required: ${ex.message}");editor=false;nameField=null};render()}catch(ex:Exception){note("Cannot start timer: ${ex.message}")}}
-private fun chooseFile(){captureName();val i=Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);startActivityForResult(i,REQUEST_FILE)}
-private fun displayName(u:Uri):String{var value=u.lastPathSegment?:"selected audio";try{contentResolver.query(u,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{c:Cursor->if(c.moveToFirst())value=c.getString(0)?:value}}catch(_:Exception){};return value}
+private fun savePreset(){captureName();try{TimerStore(this).use{it.savePreset(currentPreset())};note("Preset saved");selectionValidation.cancel();editor=false;nameField=null;render()}catch(ex:Exception){note("Cannot save: ${ex.message}")}}
+private fun createRun(p:Preset){if(p.uri.isEmpty()){note("Select an audio file first");return};if(!TimerScheduler.authorized(this)){note("Grant exact-alarm permission first");return};try{val boot=TimerScheduler.bootCount(this);if(boot<0){note("Cannot establish the current boot identity");return};val r=TimerStore(this).use{it.createRun(p,System.currentTimeMillis(),SystemClock.elapsedRealtime(),boot)};try{val status=TimerScheduler.arm(this,r);note(status);selectionValidation.cancel();editor=false;nameField=null}catch(ex:Exception){note("Alarm recovery required: ${ex.message}");selectionValidation.cancel();editor=false;nameField=null};render()}catch(ex:Exception){note("Cannot start timer: ${ex.message}")}}
+private fun chooseFile(){captureName();selectionValidation.cancel();val i=Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);startActivityForResult(i,REQUEST_FILE)}
 @Deprecated("Legacy activity result avoids AndroidX")
-override fun onActivityResult(request:Int,result:Int,data:Intent?){super.onActivityResult(request,result,data);if(request!=REQUEST_FILE||result!=RESULT_OK)return;val u=data?.data?:return;try{contentResolver.takePersistableUriPermission(u,Intent.FLAG_GRANT_READ_URI_PERMISSION)}catch(_:Exception){};val fileName=displayName(u);note("Checking audio compatibility…");Thread{val problem=try{if(fileName.lowercase(Locale.ROOT).endsWith(".wv")){contentResolver.openFileDescriptor(u,"r")?.use{pfd->val h=WavPackNative.nativeOpen(pfd.fd);try{val details=WavPackNative.nativeInfo(h)?:throw Exception("Invalid WavPack file");if(details.size<3||details[0] !in 8000..192000||details[1] !in 1..2)throw Exception("Unsupported WavPack audio")}finally{WavPackNative.nativeClose(h)}}?:throw Exception("File unavailable")}else{val p=android.media.MediaPlayer();try{p.setDataSource(this,u);p.prepare()}finally{p.release()}};null}catch(ex:Throwable){ex.message?:"File cannot be decoded"};runOnUiThread{if(problem==null){uri=u.toString();file=fileName;note("Audio selected: $fileName")}else note("Unsupported or inaccessible audio: $problem");if(editor)render()}}.start()}
+override fun onActivityResult(request:Int,result:Int,data:Intent?){
+    super.onActivityResult(request,result,data)
+    if(request!=REQUEST_FILE||result!=RESULT_OK||!editor)return
+    val u=data?.data?:return
+    note("Checking audio compatibility…")
+    val started=selectionValidation.start(this,u){outcome->
+        if(editor&&!isFinishing&&!isDestroyed){
+            captureName()
+            val selected=outcome.value
+            if(selected!=null){
+                uri=selected.uri;file=selected.file
+                note("Audio selected: $file")
+            }else note("Unsupported or inaccessible audio: ${outcome.failure?.message?:"Media preparation failed"}")
+            render()
+        }
+    }
+    if(!started)note("Previous audio check is still cleaning up; try again after it returns")
+}
 }

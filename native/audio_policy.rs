@@ -67,3 +67,23 @@ pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_
 ) -> u8 {
     u8::from(same_session(instance_hi, instance_lo, other_hi, other_lo, generation, other_generation, active != 0))
 }
+
+pub fn preparation_deadline(now: i64, budget: i64) -> i64 {
+    if now < 0 || budget <= 0 { return -1; }
+    now.checked_add(budget).unwrap_or(-1)
+}
+// 0 = pending, 1 = accept, 2 = timeout, 3 = canceled/invalid.
+pub fn preparation_state(now: i64, deadline: i64, canceled: bool, ready: bool) -> i32 {
+    if canceled || now < 0 || deadline < 0 { 3 }
+    else if now >= deadline { 2 }
+    else if ready { 1 }
+    else { 0 }
+}
+#[no_mangle]
+pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_preparationDeadline(
+    _env: *mut c_void, _obj: *mut c_void, now: i64, budget: i64
+) -> i64 { preparation_deadline(now, budget) }
+#[no_mangle]
+pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_preparationState(
+    _env: *mut c_void, _obj: *mut c_void, now: i64, deadline: i64, canceled: u8, ready: u8
+) -> i32 { preparation_state(now, deadline, canceled != 0, ready != 0) }

@@ -16,6 +16,9 @@ import android.util.Base64
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
@@ -52,6 +55,12 @@ class SelfTestPlaybackService:PlaybackService(){
     internal override fun routeEligible(obj:Any)=OutputRouteGuard.routed(obj)&&rig?.denyRoute!=true
     internal override fun event(message:String){rig?.record(message)}
     internal override fun onReleased(){rig?.releaseRival()}
+    internal override val preparationBudget:Long get()=rig?.budget?:PREPARATION_TIMEOUT_MS
+    internal override fun preparationStage(stage:String){rig?.stall(stage)}
+    internal override fun preparationLogger(): (String)->Unit {
+        val current=rig
+        return {message->current?.record(message)}
+    }
     override fun onCreate(){
         rig=ServiceTestRegistry.current
         super.onCreate()
@@ -104,8 +113,12 @@ private class ServiceRig(
     val canceled:AtomicBoolean,
     forceRestricted:Boolean=false,
     val useFocus:Boolean=false,
-    private val loseRouteDuringSeek:Boolean=false
+    private val loseRouteDuringSeek:Boolean=false,
+    private val stallAt:String?=null,
+    val budget:Long=PREPARATION_TIMEOUT_MS
 ):AutoCloseable{
+    private val stalled=AtomicBoolean(false)
+    private val stallGate=CountDownLatch(1)
     val token=UUID.randomUUID().toString()
     val prefix="fractiontimer://service-selftest/$token"
     private val dir=File(context.cacheDir,"tf_service_$token")
@@ -144,6 +157,19 @@ private class ServiceRig(
             }
         }catch(ex:Exception){dir.deleteRecursively();throw ex}
     }
+    // Deliberately ignore interrupts to model a provider or native operation
+    // that does not cooperate with cancellation. A hard test-only ceiling and
+    // close() both release the injected stall.
+    fun stall(stage:String){
+        if(stage!=stallAt||!stalled.compareAndSet(false,true))return
+        record("PREPARATION_STALL $stage")
+        val until=SystemClock.elapsedRealtime()+30000
+        while(stallGate.count!=0L&&SystemClock.elapsedRealtime()<until){
+            try{stallGate.await(100,TimeUnit.MILLISECONDS)}catch(_:InterruptedException){}
+        }
+        record("PREPARATION_STALL_RETURN $stage")
+    }
+    fun releaseStall(){stallGate.countDown()}
     fun record(message:String){
         events.add(message)
         if(loseRouteDuringSeek&&message=="Playback SEEK_REQUEST")denyRoute=true
@@ -259,6 +285,7 @@ private class ServiceRig(
         private set
     override fun close(){
         closed=true
+        releaseStall()
         // Never touch production service, production database, or real user alarms.
         onMain{
             installed.forEach{run->
@@ -279,6 +306,9 @@ private class ServiceRig(
         val noticeDeadline=SystemClock.elapsedRealtime()+2000
         while(notices.activeNotifications.any{it.id==SERVICE_NOTICE||it.id==18320}&&SystemClock.elapsedRealtime()<noticeDeadline)Thread.sleep(50)
         check(notices.activeNotifications.none{it.id==SERVICE_NOTICE||it.id==18320}){"Test notification remained active"}
+        val retirementDeadline=SystemClock.elapsedRealtime()+6000
+        while(events.count{it.startsWith("Playback ACQUIRE ")}!=events.count{it.startsWith("Playback RELEASE ")}&&
+            SystemClock.elapsedRealtime()<retirementDeadline)Thread.sleep(50)
         cleanupEvidence=ledger()+"; test notifications absent"
         check(dir.deleteRecursively()){"Failed to delete isolated service workspace"}
     }
@@ -286,9 +316,10 @@ private class ServiceRig(
 
 internal fun runServiceTests(context:Context,canceled:AtomicBoolean,focusOptIn:Boolean):List<TestResult>{
     val results=mutableListOf<TestResult>()
-    fun test(name:String,restricted:Boolean=false,focus:Boolean=false,loseRoute:Boolean=false,body:ServiceRig.()->String){
+    fun test(name:String,restricted:Boolean=false,focus:Boolean=false,loseRoute:Boolean=false,
+        stallAt:String?=null,budget:Long=PREPARATION_TIMEOUT_MS,body:ServiceRig.()->String){
         results+=try{
-            val rig=ServiceRig(context,canceled,restricted,focus,loseRoute)
+            val rig=ServiceRig(context,canceled,restricted,focus,loseRoute,stallAt,budget)
             val detail=rig.use{it.body()}
             passed(name,"$detail; ${rig.cleanupEvidence}")
         }catch(ex:ServiceProbeSkipped){notTested(name,ex.message?:"Unavailable")}
@@ -402,12 +433,83 @@ internal fun runServiceTests(context:Context,canceled:AtomicBoolean,focusOptIn:B
     test("Production service: corrupt source and duplicate terminal command"){
         val r=create(invalid)
         start(r);awaitState(r,"failed");waitDestroyed()
-        check(events.any{it=="Playback RELEASE wavpack-worker"})
+        await("Decoder worker retired"){events.any{it=="Playback RELEASE wavpack-worker"}}
         val count=events.count{it.startsWith("Playback BEGIN ")}
         send(command("ALARM").putExtra("run",r.id))
         await("Terminal run replay rejected"){events.any{it.startsWith("Playback ALARM_REJECTED run=${r.id} ")}}
         check(state(r)=="failed"&&events.count{it.startsWith("Playback BEGIN ")}==count)
         "Native decode failure persisted, worker joined, terminal run not restarted"
+    }
+    test("Preparation: stalled MediaPlayer document opening",stallAt="document",budget=2000){
+        val r=create(wav)
+        val startedAt=SystemClock.elapsedRealtime()
+        start(r)
+        await("Injected document stall"){events.contains("PREPARATION_STALL document")}
+        // The call must execute on main while the injected operation is blocked.
+        val ping=SystemClock.elapsedRealtime()
+        onMain{check(service!=null)}
+        check(SystemClock.elapsedRealtime()-ping<1000){"Main looper unresponsive during stall"}
+        awaitState(r,"failed");waitDestroyed()
+        check(detail(r).contains("timed out",ignoreCase=true))
+        check(SystemClock.elapsedRealtime()-startedAt<6000){"Timeout was not bounded"}
+        check(events.none{it=="Playback STATE run=${r.id} Playing"})
+        releaseStall()
+        await("Canceled preparation retired"){events.contains("Playback RELEASE preparation-slot")}
+        check(state(r)=="failed")
+        "Injected non-cooperative opening stall; main responsive, failed before worker returned, late worker retired"
+    }
+    test("Preparation: stalled WavPack decoder initialization",stallAt="decoder",budget=2000){
+        val r=create(wv)
+        start(r);await("Injected decoder stall"){events.contains("PREPARATION_STALL decoder")}
+        awaitState(r,"failed");waitDestroyed()
+        check(detail(r).contains("timed out",ignoreCase=true))
+        check(events.contains("Playback PREPARATION_CLEANUP_PENDING wavpack-worker"))
+        check(events.none{it=="Playback STATE run=${r.id} Playing"})
+        releaseStall()
+        await("WavPack preparation retired"){events.contains("Playback RELEASE wavpack-worker")}
+        check(state(r)=="failed")
+        "Real descriptor opened; simulated non-cooperative decoder entry; timeout withheld PCM and tracked worker until cleanup"
+    }
+    test("Preparation: explicit STOP while opening",stallAt="document",budget=8000){
+        val r=create(wav)
+        start(r);await("Injected opening stall"){events.contains("PREPARATION_STALL document")}
+        stopCurrent();awaitState(r,"stopped");waitDestroyed()
+        releaseStall()
+        await("Stopped preparation retired"){events.contains("Playback RELEASE preparation-slot")}
+        check(events.none{it=="Playback STATE run=${r.id} Playing"})
+        "Stopped before readiness; canceled worker retired without subsequent playback"
+    }
+    test("Preparation: competing timer waits for canceled predecessor",stallAt="document",budget=8000){
+        val first=create(wav,name="Stalled first run")
+        start(first);await("Injected opening stall"){events.contains("PREPARATION_STALL document")}
+        val second=create(wav,name="Replacement run")
+        start(second);awaitState(first,"interrupted")
+        await("Replacement admitted"){events.any{it.startsWith("Playback BEGIN run=${second.id} ")}}
+        check(events.count{it=="Playback ACQUIRE preparation-slot"}==1)
+        releaseStall()
+        awaitState(second,"playing")
+        val released=events.indexOf("Playback RELEASE preparation-slot")
+        val acquired=events.lastIndexOf("Playback ACQUIRE preparation-slot")
+        check(released in 0 until acquired){"Overlapping preparation ownership"}
+        check(events.none{it=="Playback STATE run=${first.id} Playing"})
+        stopCurrent();awaitState(second,"stopped")
+        "Replacement waited for old worker retirement, then prepared normally; obsolete run never played"
+    }
+    test("Preparation: repeated deadlines do not accumulate workers",stallAt="document",budget=2000){
+        val first=create(wav)
+        start(first);await("Injected opening stall"){events.contains("PREPARATION_STALL document")}
+        awaitState(first,"failed");waitDestroyed()
+        val second=create(wav)
+        start(second);awaitState(second,"failed");waitDestroyed()
+        check(detail(second).contains("timed out",ignoreCase=true))
+        check(events.count{it=="Playback ACQUIRE preparation-slot"}==1){"Second worker started while prior worker remained stalled"}
+        releaseStall()
+        await("Retired sole worker"){events.contains("Playback RELEASE preparation-slot")}
+        val third=create(wav)
+        start(third);awaitState(third,"playing")
+        stopCurrent();awaitState(third,"stopped")
+        check(events.count{it=="Playback ACQUIRE preparation-slot"}==2)
+        "Two failed sessions, only one outstanding worker; later session recovered once the slot retired"
     }
     for((name,gain,loss) in listOf(Triple("permanent",AudioManager.AUDIOFOCUS_GAIN,AudioManager.AUDIOFOCUS_LOSS),
         Triple("transient",AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,AudioManager.AUDIOFOCUS_LOSS_TRANSIENT))){
@@ -423,6 +525,126 @@ internal fun runServiceTests(context:Context,canceled:AtomicBoolean,focusOptIn:B
             waitDestroyed()
             Thread.sleep(500);check(state(r)=="interrupted"&&service==null)
             "Real Android focus request and loss callback $loss; released focus, no automatic resumption"
+        }
+    }
+    results.addAll(runPreparationLaneTests(context,canceled))
+    return results
+}
+
+private fun waitPreparationTest(canceled:AtomicBoolean,label:String,timeout:Long=7000,condition:()->Boolean){
+    val until=SystemClock.elapsedRealtime()+timeout
+    while(!condition()){
+        if(canceled.get())throw ServiceProbeSkipped("Self-test dialog closed")
+        check(SystemClock.elapsedRealtime()<until){"$label timed out"}
+        Thread.sleep(50)
+    }
+}
+private fun holdPreparation(gate:CountDownLatch){
+    val until=SystemClock.elapsedRealtime()+20000
+    while(gate.count!=0L&&SystemClock.elapsedRealtime()<until){
+        try{gate.await(100,TimeUnit.MILLISECONDS)}catch(_:InterruptedException){}
+    }
+}
+private fun runPreparationLaneTests(context:Context,canceled:AtomicBoolean):List<TestResult>{
+    val results=mutableListOf<TestResult>()
+    fun test(name:String,body:()->String){
+        results+=try{passed(name,body())}
+        catch(ex:ServiceProbeSkipped){notTested(name,ex.message?:"Unavailable")}
+        catch(ex:Exception){failed(name,ex)}
+        catch(ex:LinkageError){failed(name,ex)}
+        catch(ex:AssertionError){failed(name,ex)}
+    }
+    test("Rust preparation deadline and late-result policy"){
+        val p=AudioPolicyNative
+        val deadline=p.preparationDeadline(1000,15000)
+        check(deadline==16000L)
+        check(p.preparationState(15999,deadline,false,false)==0)
+        check(p.preparationState(15999,deadline,false,true)==1)
+        check(p.preparationState(16000,deadline,false,true)==2)
+        check(p.preparationState(17000,deadline,true,true)==3)
+        check(p.preparationDeadline(Long.MAX_VALUE,1)==-1L)
+        "Installed JNI: deadline equality rejects readiness; cancellation and overflow fail closed"
+    }
+    test("Preparation lane: real MediaPlayer result returned after deadline"){
+        val dir=File(context.cacheDir,"tf_prep_late_${UUID.randomUUID()}")
+        check(dir.mkdir())
+        val file=File(dir,"silent.wav")
+        val lane=PreparationLane()
+        val gate=CountDownLatch(1)
+        val prepared=AtomicBoolean(false)
+        val deliveries=AtomicInteger(0)
+        val disposed=AtomicInteger(0)
+        val failure=AtomicReference<Throwable>()
+        var task:PreparationTask<android.media.MediaPlayer>?=null
+        try{
+            file.writeBytes(silentWav())
+            onMain{
+                task=checkNotNull(lane.start(PreparationControl(2000),{control->
+                    val p=MediaPreparation.preparePlayer(context,Uri.fromFile(file),control)
+                    prepared.set(true)
+                    holdPreparation(gate)
+                    p
+                },{p->p.release();disposed.incrementAndGet()},
+                {result->
+                    deliveries.incrementAndGet()
+                    failure.set(result.failure)
+                    result.value?.release()
+                }))
+            }
+            waitPreparationTest(canceled,"Actual player prepared"){prepared.get()}
+            waitPreparationTest(canceled,"Timeout notification"){deliveries.get()==1}
+            check(failure.get()?.message?.contains("timed out")==true)
+            check(onMain{lane.busy()})
+            gate.countDown()
+            waitPreparationTest(canceled,"Late resource disposal"){disposed.get()==1&&!onMain{lane.busy()}}
+            check(deliveries.get()==1)
+            "Real prepared player returned after expiry; exactly one failure delivered and late resource released without adoption"
+        }finally{
+            gate.countDown()
+            onMain{task?.cancel()}
+            waitPreparationTest(AtomicBoolean(false),"Preparation cleanup"){!onMain{lane.busy()}}
+            check(dir.deleteRecursively())
+        }
+    }
+    test("Audio selection: stalled validation preserves previous file and recovers"){
+        val dir=File(context.cacheDir,"tf_prep_selection_${UUID.randomUUID()}")
+        check(dir.mkdir())
+        val replacement=File(dir,"replacement.wav")
+        val lane=PreparationLane()
+        val validator=SelectionValidation(lane)
+        val old=SelectedAudio("content://previous/selection","previous.wv")
+        val selection=AtomicReference(old)
+        val gate=CountDownLatch(1)
+        val entered=AtomicBoolean(false)
+        val responses=AtomicInteger(0)
+        val failure=AtomicReference<Throwable>()
+        fun receive(result:PreparationOutcome<SelectedAudio>){
+            result.value?.let{selection.set(it)}
+            failure.set(result.failure)
+            responses.incrementAndGet()
+        }
+        try{
+            replacement.writeBytes(silentWav())
+            val uri=Uri.fromFile(replacement)
+            onMain{check(validator.start(context,uri,2000,{stage->
+                if(stage=="decoder"){entered.set(true);holdPreparation(gate)}
+            },::receive))}
+            waitPreparationTest(canceled,"Validation decoder entry"){entered.get()}
+            waitPreparationTest(canceled,"Validation timeout"){responses.get()==1}
+            check(failure.get()?.message?.contains("timed out")==true&&selection.get()==old)
+            check(!onMain{validator.start(context,uri,deliver=::receive)}){"Unretired validation accepted another worker"}
+            gate.countDown()
+            waitPreparationTest(canceled,"Validation retirement"){!onMain{lane.busy()}}
+            check(selection.get()==old&&responses.get()==1)
+            onMain{check(validator.start(context,uri,deliver=::receive))}
+            waitPreparationTest(canceled,"Replacement validation"){responses.get()==2}
+            check(failure.get()==null&&selection.get()==SelectedAudio(uri.toString(),replacement.name))
+            "Same editor validation controller; timed-out replacement did not change selection, admission stayed bounded, subsequent real validation succeeded"
+        }finally{
+            gate.countDown()
+            onMain{validator.cancel()}
+            waitPreparationTest(AtomicBoolean(false),"Selection cleanup"){!onMain{lane.busy()}}
+            check(dir.deleteRecursively())
         }
     }
     return results
