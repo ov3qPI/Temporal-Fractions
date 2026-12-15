@@ -78,3 +78,11 @@ fn preparation_expiry_and_cancel_take_precedence_over_ready() {
     assert_eq!(preparation_deadline(i64::MAX,1),-1);
     assert_eq!(preparation_deadline(0,0),-1);
 }
+
+#[test]
+fn startup_recovers_only_abandoned_playback() {
+    assert_eq!(abandoned_playback(true,false),1);
+    assert_eq!(abandoned_playback(false,true),2);
+    assert_eq!(abandoned_playback(false,false),0);
+    assert_eq!(abandoned_playback(true,true),0);
+}

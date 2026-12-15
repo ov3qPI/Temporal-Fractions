@@ -8,6 +8,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.database.sqlite.SQLiteException
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
@@ -286,6 +287,141 @@ private fun runSimulations(context: Context): List<TestResult> {
         controller.restore()
         check(get(first.id).state == "canceled")
         "Real isolated SQLite; stale compare-and-set rejected and canceled run stayed terminal"
+    }
+    results += try {
+        val app = context.applicationContext as? TemporalFractionsApplication
+            ?: error("Production Application not registered")
+        check(app.startupRecoveryComplete) { "Startup recovery has not completed" }
+        passed("Playback recovery: installed application startup", "Manifest-selected Application completed recovery before the diagnostic Activity ran")
+    } catch (ex: Exception) { failed("Playback recovery: installed application startup", ex) }
+    catch (ex: LinkageError) { failed("Playback recovery: installed application startup", ex) }
+    catch (ex: AssertionError) { failed("Playback recovery: installed application startup", ex) }
+
+    test("Playback recovery: process loss after alarm acceptance") {
+        val run = create()
+        controller.arm(run)
+        val armed = expectArmed(run.id)
+        now = now.copy(wall = armed.deadlineWall, elapsed = armed.deadlineElapsed)
+        check(controller.acceptAlarm(armed.id, armed.generation) != null)
+        val fired = get(run.id)
+        check(fired.state == "fired")
+        scheduled.clear() // The original one-shot alarm has been delivered.
+        val recovery = ProcessPlaybackRecovery()
+        check(recovery.run { store() } == 1 && recovery.completed)
+        val after = get(run.id)
+        check(after.state == "interrupted" && after.detail.contains("sound not replayed"))
+        check(after == fired.copy(state = after.state, detail = after.detail))
+        check(controller.acceptAlarm(run.id, fired.generation) == null)
+        check(active().isEmpty() && scheduled.isEmpty())
+        "Actual alarm acceptance transaction; new process-recovery instance and reopened SQLite marked the run interrupted without scheduling"
+    }
+    test("Playback recovery: process loss during preparation") {
+        val run = create()
+        controller.arm(run)
+        val armed = expectArmed(run.id)
+        now = now.copy(wall = armed.deadlineWall, elapsed = armed.deadlineElapsed)
+        var requested = 0
+        dispatchTimerAlarm(armed.id, armed.generation, controller::acceptAlarm,
+            { requested++ }, { _, ex -> throw ex }, { log.add(it) })
+        check(requested == 1)
+        scheduled.clear()
+        // The real service leaves the run fired until media/route readiness.
+        // Simulate loss during this interval; no live service is destroyed.
+        val before = get(run.id)
+        check(before.state == "fired")
+        check(ProcessPlaybackRecovery().run { store() } == 1)
+        val after = get(run.id)
+        check(after.state == "interrupted" && after.detail.contains("before playback was confirmed"))
+        check(after == before.copy(state = after.state, detail = after.detail))
+        dispatchTimerAlarm(run.id, armed.generation, controller::acceptAlarm,
+            { requested++ }, { _, ex -> throw ex }, { log.add(it) })
+        check(requested == 1 && scheduled.isEmpty())
+        "Shared handoff accepted once; persisted preparation state recovered without repeating the launch request"
+    }
+    test("Playback recovery: process loss during playing") {
+        val run = create()
+        store().use { db ->
+            check(db.fire(run.id, run.generation) != null)
+            db.updateRun(run.id, "playing", "Playing")
+        }
+        val before = get(run.id)
+        check(ProcessPlaybackRecovery().run { store() } == 1)
+        val after = get(run.id)
+        check(after.state == "interrupted" && after.detail.contains("during playback"))
+        check(after == before.copy(state = after.state, detail = after.detail))
+        check(controller.acceptAlarm(run.id, run.generation) == null)
+        "Reopened persisted playing state; only state and detail changed, no playback request"
+    }
+    test("Playback recovery: preserve countdowns, terminal history and presets") {
+        val preserved = listOf("armed", "awaiting_permission", "awaiting_schedule", "awaiting_clock",
+            "completed", "stopped", "interrupted", "failed", "blocked", "canceled", "missed").map { state ->
+            val run = create()
+            store().use { it.updateRun(run.id, state, "Preserve $state") }
+            get(run.id)
+        }
+        val priorPresets = store().use { it.presets(false) }
+        val orphan = create()
+        store().use { check(it.fire(orphan.id, orphan.generation) != null) }
+        val presets = store().use { it.presets(false) }
+        check(presets.containsAll(priorPresets))
+        val activeBefore = active()
+        check(ProcessPlaybackRecovery().run { store() } == 1)
+        check(get(orphan.id).state == "interrupted")
+        for (run in preserved) check(get(run.id) == run) { "Changed preserved state ${run.state}" }
+        check(active() == activeBefore)
+        check(store().use { it.presets(false) } == presets)
+        check(scheduled.isEmpty())
+        "All four recoverable countdown states, seven terminal states, preset snapshots and deadlines preserved exactly; startup sweep did not install alarms"
+    }
+    test("Playback recovery: idempotence and one sweep per process") {
+        val abandoned = create()
+        store().use { check(it.fire(abandoned.id, abandoned.generation) != null) }
+        val recovery = ProcessPlaybackRecovery()
+        check(recovery.run { store() } == 1)
+        val recovered = get(abandoned.id)
+        check(ProcessPlaybackRecovery().run { store() } == 0)
+        check(get(abandoned.id) == recovered)
+        val live = create()
+        store().use {
+            check(it.fire(live.id, live.generation) != null)
+            it.updateRun(live.id, "playing", "Playing")
+        }
+        val before = get(live.id)
+        check(recovery.run { error("A completed startup guard must not open the store again") } == 0)
+        check(get(live.id) == before)
+        check(ProcessPlaybackRecovery().run { store() } == 1)
+        check(get(live.id).state == "interrupted" && get(abandoned.id) == recovered)
+        "Repeated fresh recovery is idempotent; same-process guard never sweeps live playback; a simulated later process reconciles it"
+    }
+    test("Playback recovery: SQLite transaction rollback and retry") {
+        val fired = create()
+        val playing = create()
+        store().use { db ->
+            check(db.fire(fired.id, fired.generation) != null)
+            check(db.fire(playing.id, playing.generation) != null)
+            db.updateRun(playing.id, "playing", "Playing")
+            // Abort the second state-group UPDATE, after the fired update ran.
+            db.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_recovery BEFORE UPDATE OF state ON runs " +
+                    "WHEN OLD.id = ${playing.id} AND NEW.state = 'interrupted' " +
+                    "BEGIN SELECT RAISE(ABORT, 'injected recovery failure'); END")
+        }
+        val beforeFired = get(fired.id)
+        val beforePlaying = get(playing.id)
+        val recovery = ProcessPlaybackRecovery()
+        var failedAsExpected = false
+        try {
+            recovery.run { store() }
+        } catch (ex: SQLiteException) {
+            check(ex.message?.contains("injected recovery failure") == true)
+            failedAsExpected = true
+        }
+        check(failedAsExpected && !recovery.completed)
+        check(get(fired.id) == beforeFired && get(playing.id) == beforePlaying)
+        store().use { it.writableDatabase.execSQL("DROP TRIGGER fail_recovery") }
+        check(recovery.run { store() } == 2 && recovery.completed)
+        check(get(fired.id).state == "interrupted" && get(playing.id).state == "interrupted")
+        "Real SQLite trigger aborted the second update; both rows rolled back, guard remained incomplete, retry committed both"
     }
     return results
 }

@@ -87,3 +87,18 @@ pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_
 pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_preparationState(
     _env: *mut c_void, _obj: *mut c_void, now: i64, deadline: i64, canceled: u8, ready: u8
 ) -> i32 { preparation_state(now, deadline, canceled != 0, ready != 0) }
+
+// Startup only: a previous process cannot still own a fired or playing run.
+// Fired also represents preparation before the backend is ready.
+// 0 = preserve, 1 = abandoned before playing, 2 = abandoned while playing.
+pub fn abandoned_playback(fired: bool, playing: bool) -> i32 {
+    match (fired, playing) {
+        (true, false) => 1,
+        (false, true) => 2,
+        _ => 0,
+    }
+}
+#[no_mangle]
+pub extern "system" fn Java_cc0_temporalfractions_a0he7vjet48_AudioPolicyNative_abandonedPlayback(
+    _env: *mut c_void, _obj: *mut c_void, fired: u8, playing: u8
+) -> i32 { abandoned_playback(fired != 0, playing != 0) }

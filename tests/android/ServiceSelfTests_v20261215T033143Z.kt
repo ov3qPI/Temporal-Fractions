@@ -440,6 +440,46 @@ internal fun runServiceTests(context:Context,canceled:AtomicBoolean,focusOptIn:B
         check(state(r)=="failed"&&events.count{it.startsWith("Playback BEGIN ")}==count)
         "Native decode failure persisted, worker joined, terminal run not restarted"
     }
+    test("Playback recovery: obsolete service commands rejected"){
+        val fired=create(wav)
+        val playing=create(wv)
+        store().use{db->
+            check(db.fire(fired.id,fired.generation)!=null)
+            check(db.fire(playing.id,playing.generation)!=null)
+            db.updateRun(playing.id,"playing","Playing")
+        }
+        check(ProcessPlaybackRecovery().run{store()}==2)
+        for(run in listOf(fired,playing)){
+            send(command("ALARM").putExtra("run",run.id))
+            await("Recovered run rejected"){
+                events.contains("Playback ALARM_REJECTED run=${run.id} state=interrupted")
+            }
+            waitDestroyed()
+            check(state(run)=="interrupted")
+        }
+        check(events.none{it.startsWith("Playback BEGIN ")||it.startsWith("Playback ACQUIRE ")})
+        "Actual service rejected both stale requests after simulated startup recovery, without acquiring playback resources"
+    }
+    test("Playback recovery: ordinary resume reconciliation preserves live playback"){
+        val recovery=ProcessPlaybackRecovery()
+        check(recovery.run{store()}==0)
+        val run=create(wav)
+        start(run);awaitState(run,"playing")
+        val pending=create(wv)
+        store().use{check(it.fire(pending.id,pending.generation)!=null)}
+        val activeService=checkNotNull(service)
+        val prior=store().use{checkNotNull(it.getRun(run.id))}
+        val pendingBefore=store().use{checkNotNull(it.getRun(pending.id))}
+        // Same production countdown controller operation used by Activity.onResume.
+        onMain{controller.restore()}
+        check(recovery.run{error("Startup recovery ran twice in the same process")}==0)
+        check(store().use{it.getRun(run.id)}==prior)
+        check(store().use{it.getRun(pending.id)}==pendingBefore)
+        check(service===activeService)
+        check(events.none{it.startsWith("Playback END ")})
+        stopCurrent();awaitState(run,"stopped")
+        "Live silent service and pending fired handoff survived ordinary countdown restore; startup guard was not reopened"
+    }
     test("Preparation: stalled MediaPlayer document opening",stallAt="document",budget=2000){
         val r=create(wav)
         val startedAt=SystemClock.elapsedRealtime()

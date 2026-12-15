@@ -13,4 +13,5 @@ internal object AudioPolicyNative {
     external fun sameSession(instanceHi: Long, instanceLo: Long, otherHi: Long, otherLo: Long, generation: Long, otherGeneration: Long, active: Boolean): Boolean
     external fun preparationDeadline(now: Long, budget: Long): Long
     external fun preparationState(now: Long, deadline: Long, canceled: Boolean, ready: Boolean): Int
+    external fun abandonedPlayback(fired: Boolean, playing: Boolean): Int
 }

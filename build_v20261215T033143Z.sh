@@ -3,7 +3,7 @@ set +x
 set -Eeuo pipefail
 umask 077
 export LC_ALL=C
-SCRIPT_ID=TemporalFractions_build_v20261215T015200Z
+SCRIPT_ID=TemporalFractions_build_v20261215T033143Z
 PROJECT="$(cd "${1:?source directory required}" && pwd)"
 MODE="${2:-focused}"
 case "$MODE" in focused|full|skip|release) ;; *) echo "Invalid test mode" >&2; exit 2;; esac
@@ -81,12 +81,12 @@ for item in "${NATIVE_SRCS[@]}"; do
     [[ -f "$VENDOR/src/$item.c" ]] || fail "Missing upstream source: $item.c"
     NATIVE_FILES+=("$VENDOR/src/$item.c")
 done
-for f in AndroidManifest.xml native/WavPackBridge_v20261104T222055Z.c native/countdown_reconciliation.rs native/countdown_jni.rs native/audio_policy.rs src/WavPackNative.java docs/LICENSE_CC0.txt docs/THIRD_PARTY_LICENSES.txt; do
+for f in AndroidManifest.xml native/WavPackBridge_v20261104T222055Z.c native/countdown_reconciliation.rs native/countdown_jni.rs native/audio_policy.rs src/TemporalFractionsApplication_v20261215T033143Z.kt src/WavPackNative.java docs/LICENSE_CC0.txt docs/THIRD_PARTY_LICENSES.txt; do
     [[ -s "$PROJECT/$f" ]] || fail "Missing source: $f"
 done
 [[ -d "$PROJECT/res" && -d "$PROJECT/src" ]] || fail "Incomplete source tree"
 if [[ "$MODE" != release ]]; then
-    [[ -s "$PROJECT/tests/android/CountdownSelfTests_v20261214T230130Z.kt" && -s "$PROJECT/tests/android/AudioSelfTests_v20261214T230130Z.kt" && -s "$PROJECT/tests/android/ServiceSelfTests_v20261215T015200Z.kt" && -s "$PROJECT/tests/android/AudioFixtures_v20261214T210000Z.kt" && -s "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" ]] || fail "Development self-test inputs missing"
+    [[ -s "$PROJECT/tests/android/CountdownSelfTests_v20261215T033143Z.kt" && -s "$PROJECT/tests/android/AudioSelfTests_v20261214T230130Z.kt" && -s "$PROJECT/tests/android/ServiceSelfTests_v20261215T033143Z.kt" && -s "$PROJECT/tests/android/AudioFixtures_v20261214T210000Z.kt" && -s "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" ]] || fail "Development self-test inputs missing"
 fi
 [[ "$(sed -n 's/.*<manifest .*package="\([^"]*\)".*/\1/p' "$PROJECT/AndroidManifest.xml")" == "$ID" ]] || fail "Unexpected manifest application ID"
 RUST_TARGET=aarch64-linux-android
@@ -161,8 +161,8 @@ if [[ "$MODE" == release ]]; then
     printf 'package %s\ninternal object DiagnosticsActions { val entries: List<Pair<String, (android.app.Activity) -> Unit>> = emptyList() }\n' "$ID" > "$WORK/DiagnosticsActions.kt"
     EXTRA_SOURCES+=("$WORK/DiagnosticsActions.kt")
 else
-    [[ -s "$PROJECT/tests/android/CountdownSelfTests_v20261214T230130Z.kt" ]] || fail "Development self-test sources missing"
-    EXTRA_SOURCES+=("$PROJECT/tests/android/CountdownSelfTests_v20261214T230130Z.kt" "$PROJECT/tests/android/AudioSelfTests_v20261214T230130Z.kt" "$PROJECT/tests/android/AudioFixtures_v20261214T210000Z.kt" "$PROJECT/tests/android/ServiceSelfTests_v20261215T015200Z.kt" "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt")
+    [[ -s "$PROJECT/tests/android/CountdownSelfTests_v20261215T033143Z.kt" ]] || fail "Development self-test sources missing"
+    EXTRA_SOURCES+=("$PROJECT/tests/android/CountdownSelfTests_v20261215T033143Z.kt" "$PROJECT/tests/android/AudioSelfTests_v20261214T230130Z.kt" "$PROJECT/tests/android/AudioFixtures_v20261214T210000Z.kt" "$PROJECT/tests/android/ServiceSelfTests_v20261215T033143Z.kt" "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt")
     APP_MANIFEST="$WORK/AndroidManifest.xml"
     sed 's@</application>@<receiver android:name=".SelfTestAlarmReceiver" android:exported="false"/>\n<receiver android:name=".SelfTestPlaybackAlarmReceiver" android:exported="false"/>\n<service android:name=".SelfTestPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" android:stopWithTask="true"/>\n</application>@' "$PROJECT/AndroidManifest.xml" > "$APP_MANIFEST"
     [[ "$(grep -Fc 'android:name=".SelfTestAlarmReceiver" android:exported="false"' "$APP_MANIFEST")" == 1 ]] || fail "Development receiver manifest insertion failed"

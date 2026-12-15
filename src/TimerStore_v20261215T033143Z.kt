@@ -8,7 +8,7 @@ import java.util.Locale
 data class Preset(val id:Long,val name:String,val period:Int,val radix:Int,val level:Int,val uri:String,val file:String)
 data class TimerRun(val id:Long,val presetId:Long,val name:String,val period:Int,val radix:Int,val level:Int,val durationNs:Long,val uri:String,val file:String,val startWall:Long,val startElapsed:Long,val deadlineWall:Long,val deadlineElapsed:Long,val bootCount:Int,val generation:Long,val state:String,val detail:String)
 class TimerStore internal constructor(ctx:Context, databaseName:String = "temporal_fractions.sqlite"):SQLiteOpenHelper(ctx,databaseName,null,1) {
-companion object {const val SOURCE_ID="TimerStore_v20261214T193500Z"}
+companion object {const val SOURCE_ID="TimerStore_v20261215T033143Z"}
 override fun onCreate(db:SQLiteDatabase){db.execSQL("CREATE TABLE presets(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,period INTEGER NOT NULL,radix INTEGER NOT NULL,level INTEGER NOT NULL,uri TEXT NOT NULL,file TEXT NOT NULL)");db.execSQL("CREATE TABLE runs(id INTEGER PRIMARY KEY AUTOINCREMENT,preset_id INTEGER NOT NULL,name TEXT NOT NULL,period INTEGER NOT NULL,radix INTEGER NOT NULL,level INTEGER NOT NULL,duration_ns INTEGER NOT NULL,uri TEXT NOT NULL,file TEXT NOT NULL,start_wall INTEGER NOT NULL,start_elapsed INTEGER NOT NULL,deadline_wall INTEGER NOT NULL,deadline_elapsed INTEGER NOT NULL,boot_count INTEGER NOT NULL,generation INTEGER NOT NULL DEFAULT 1,state TEXT NOT NULL,detail TEXT NOT NULL DEFAULT '')")}
 override fun onUpgrade(db:SQLiteDatabase,old:Int,now:Int){throw IllegalStateException("No migrations from $old to $now")}
 private fun Cursor.preset()=Preset(getLong(0),getString(1),getInt(2),getInt(3),getInt(4),getString(5),getString(6))
@@ -26,6 +26,32 @@ val v=ContentValues().apply {put("preset_id",p.id);put("name",p.name);put("perio
 val id=writableDatabase.insertOrThrow("runs",null,v);return getRun(id)!!
 }
 fun updateRun(id:Long,state:String,detail:String){val v=ContentValues().apply{put("state",state);put("detail",detail)};writableDatabase.update("runs",v,"id=?",arrayOf(id.toString()))}
+// Called only on fresh process startup, before a receiver or service can
+// own playback. Both state groups commit together or neither does.
+// No alarm installation, generation change, or snapshot modification.
+internal fun recoverAbandonedPlayback(): Int {
+    val db = writableDatabase
+    db.beginTransaction()
+    try {
+        var recovered = 0
+        for (state in listOf("fired", "playing")) {
+            val detail = when (AudioPolicyNative.abandonedPlayback(state == "fired", state == "playing")) {
+                1 -> "Previous process ended before playback was confirmed; sound not replayed"
+                2 -> "Previous process ended during playback; sound not replayed"
+                else -> error("Invalid abandoned playback recovery decision")
+            }
+            val values = ContentValues().apply {
+                put("state", "interrupted")
+                put("detail", detail)
+            }
+            recovered = Math.addExact(recovered, db.update("runs", values, "state=?", arrayOf(state)))
+        }
+        db.setTransactionSuccessful()
+        return recovered
+    } finally {
+        db.endTransaction()
+    }
+}
 // Compare-and-set: a stale decision must not overwrite a canceled or fired run.
 fun reconcileRun(previous: TimerRun, next: TimerRun): Boolean {
     val values = ContentValues().apply {
