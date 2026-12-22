@@ -22,7 +22,7 @@ companion object {
     @Volatile var nowPlaying=""
         private set
     private var owner:PlaybackService?=null
-    internal fun stopRun(id:Long){owner?.let{if(!it.isolated&&it.currentRun==id)it.finish("Stopped")}}
+    internal fun stopRun(id:Long){owner?.let{if(!it.isolated)it.stopMatchingRun(id)}}
     private val retiring=mutableListOf<WavPackStreamer>()
     private val reaper=Handler(Looper.getMainLooper())
     private fun retirePreparation(w:WavPackStreamer,log:(String)->Unit,reportRelease:Boolean){
@@ -124,6 +124,7 @@ private fun createSession(token:Long){
     },main)
     s.setActive(true)
 }
+internal fun stopMatchingRun(id:Long){if(active&&currentRun==id)finish("Stopped")}
 internal fun sessionAction(token:Long,reason:String){
     if(current(token))finish(reason) else audit("STALE media-session generation=$token")
 }

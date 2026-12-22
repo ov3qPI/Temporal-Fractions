@@ -26,29 +26,32 @@ internal object TimerNotifications {
     const val DISMISS="cc0.temporalfractions.a0he7vjet48.DISMISS_NOTICE"
     private fun manager(c:Context)=checkNotNull(c.getSystemService(NotificationManager::class.java))
     private fun tag(n:TimerNotice)=PREFIX+n.series
-    private fun action(c:Context,n:TimerNotice,action:String)=PendingIntent.getBroadcast(c,0,
-        Intent(c,TimerNoticeReceiver::class.java).setAction(action).setData(Uri.parse("fractionnotice://action/${n.series}/${n.runId}/${n.generation}/$action"))
+    private fun action(c:Context,n:TimerNotice,action:String,receiver:Class<out BroadcastReceiver>,prefix:String)=PendingIntent.getBroadcast(c,0,
+        Intent(c,receiver).setAction(action).setData(Uri.parse("$prefix/${n.series}/${n.runId}/${n.generation}/$action"))
             .putExtra("series",n.series).putExtra("run",n.runId).putExtra("generation",n.generation),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-    fun available(c:Context):Boolean{
+    fun available(c:Context,channelId:String=CHANNEL,label:String="Timer notifications"):Boolean{
         val nm=manager(c)
-        nm.createNotificationChannel(NotificationChannel(CHANNEL,"Timer notifications",NotificationManager.IMPORTANCE_LOW).apply{
+        nm.createNotificationChannel(NotificationChannel(channelId,label,NotificationManager.IMPORTANCE_LOW).apply{
             setSound(null,null);enableVibration(false);enableLights(false)
         })
-        val channel=nm.getNotificationChannel(CHANNEL)?:return false
+        val channel=nm.getNotificationChannel(channelId)?:return false
         return nm.areNotificationsEnabled()&&channel.importance!=NotificationManager.IMPORTANCE_NONE&&channel.sound==null&&!channel.shouldVibrate()
+    }
+    fun build(c:Context,n:TimerNotice,r:TimerRun,channelId:String=CHANNEL,
+        receiver:Class<out BroadcastReceiver> = TimerNoticeReceiver::class.java,prefix:String="fractionnotice://action"):Notification{
+        val metadata=Bundle().apply{putLong(EXTRA_RUN,r.id);putLong(EXTRA_GENERATION,r.generation)}
+        val builder=Notification.Builder(c,channelId).setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setColor(Color.RED).setContentTitle(r.name).setShowWhen(false).setAutoCancel(false).setOngoing(false)
+            .setOnlyAlertOnce(true).setExtras(metadata).setDeleteIntent(action(c,n,DISMISS,receiver,prefix))
+        if(r.effects and TimerEffectsNative.REPEAT==0){
+            builder.addAction(Notification.Action.Builder(Icon.createWithResource(c,android.R.drawable.ic_media_play),"Restart",action(c,n,RESTART,receiver,prefix)).build())
+        }
+        return builder.build()
     }
     private fun post(c:Context,n:TimerNotice,r:TimerRun){
         if(!available(c)){AudioDiagnostics.event(c,"Timer ${r.id}: textual notification withheld; enable silent Timer notifications in Android settings");return}
-        val nm=manager(c)
-        val metadata=Bundle().apply{putLong(EXTRA_RUN,r.id);putLong(EXTRA_GENERATION,r.generation)}
-        val builder=Notification.Builder(c,CHANNEL).setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setColor(Color.RED).setContentTitle(r.name).setShowWhen(false).setAutoCancel(false).setOngoing(false)
-            .setOnlyAlertOnce(true).setExtras(metadata).setDeleteIntent(action(c,n,DISMISS))
-        if(r.effects and TimerEffectsNative.REPEAT==0){
-            builder.addAction(Notification.Action.Builder(Icon.createWithResource(c,android.R.drawable.ic_media_play),"Restart",action(c,n,RESTART)).build())
-        }
-        nm.notify(tag(n),ID,builder.build())
+        manager(c).notify(tag(n),ID,build(c,n,r))
         TimerStore(c).use{it.markNotice(n,"posted")}
     }
     fun deliver(c:Context,r:TimerRun){
@@ -74,16 +77,21 @@ internal object TimerNotifications {
             }
         }catch(ex:Exception){AudioDiagnostics.event(c,"Notification recovery failed: ${ex.message}")}
     }
-    fun receive(c:Context,i:Intent){
+    fun receive(c:Context,i:Intent)=receiveAction(i,{TimerStore(c)},{TimerScheduler.snapshot(c)},
+        {n->manager(c).cancel(tag(n),ID)},PlaybackService::stopRun,{TimerScheduler.arm(c,it)},
+        {AudioDiagnostics.event(c,it)})
+    fun receiveAction(i:Intent,openStore:()->TimerStore,clock:()->TimerSnapshot,
+        cancel:(TimerNotice)->Unit,stop:(Long)->Unit,arm:(TimerRun)->Unit,log:(String)->Unit){
         if(i.action!=RESTART&&i.action!=DISMISS)return
         val series=i.getLongExtra("series",-1)
-        val n=TimerStore(c).use{it.notice(series)}?:return
+        val n=openStore().use{it.notice(series)}?:return
         if(n.runId!=i.getLongExtra("run",-1)||n.generation!=i.getLongExtra("generation",-1)||n.state !in setOf("pending","posted"))return
-        if(i.action==DISMISS){TimerStore(c).use{it.markNotice(n,"dismissed")};return}
-        val next=TimerStore(c).use{it.restart(n,TimerScheduler.snapshot(c))}?:return
-        try{manager(c).cancel(tag(n),ID)}catch(ex:Exception){AudioDiagnostics.event(c,"Restart notification cleanup failed: ${ex.message}")}
-        try{PlaybackService.stopRun(n.runId)}catch(ex:Exception){AudioDiagnostics.event(c,"Restart audio cleanup failed: ${ex.message}")}
-        try{TimerScheduler.arm(c,next)}catch(ex:Exception){AudioDiagnostics.event(c,"Restart scheduling deferred: ${ex.message}")}
+        if(i.action==DISMISS){openStore().use{it.markNotice(n,"dismissed")};return}
+        val next=openStore().use{it.restart(n,clock())}?:return
+        log("Timer ${n.runId}: restart accepted; successor=${next.id}")
+        try{cancel(n)}catch(ex:Exception){log("Restart notification cleanup failed: ${ex.message}")}
+        try{stop(n.runId)}catch(ex:Exception){log("Restart audio cleanup failed: ${ex.message}")}
+        try{arm(next)}catch(ex:Exception){log("Restart scheduling deferred: ${ex.message}")}
     }
 }
 class TimerNoticeReceiver:BroadcastReceiver(){

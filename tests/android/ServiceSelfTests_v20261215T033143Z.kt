@@ -1,6 +1,9 @@
 package cc0.temporalfractions.a0he7vjet48
 
+import android.app.Notification
 import android.app.NotificationManager
+import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -27,6 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 private const val SERVICE_ALARM = "cc0.temporalfractions.a0he7vjet48.SERVICE_TEST_FIRE"
 private const val SERVICE_NOTICE = 18317
+private const val TEXT_NOTICE = 18321
 private class ServiceProbeSkipped(message:String):Exception(message)
 private val main = Handler(Looper.getMainLooper())
 private fun <T> onMain(body:()->T):T {
@@ -88,8 +92,14 @@ class SelfTestPlaybackService:PlaybackService(){
 
 class SelfTestPlaybackAlarmReceiver:BroadcastReceiver(){
     override fun onReceive(context:Context,intent:Intent){
-        if(intent.action!=SERVICE_ALARM)return
         val rig=ServiceTestRegistry.current?:return
+        if(intent.action==TimerNotifications.RESTART||intent.action==TimerNotifications.DISMISS){
+            if(!rig.closed&&!rig.canceled.get()&&intent.dataString?.startsWith("${rig.prefix}/notice/")==true){
+                rig.receiveNotice(intent)
+            }
+            return
+        }
+        if(intent.action!=SERVICE_ALARM)return
         val id=intent.getLongExtra("run",-1)
         val generation=intent.getLongExtra("generation",-1)
         if(rig.closed||intent.dataString!="${rig.prefix}/$id/$generation")return
@@ -180,8 +190,8 @@ private class ServiceRig(
             throw ServiceProbeSkipped("Production timer or preview took priority")
     }
     fun store()=TimerStore(context,database)
-    fun create(file:File,clock:TimerSnapshot=TimerScheduler.snapshot(context),name:String="Silent self-test"):TimerRun=store().use{db->
-        val p=Preset(0,name,0,2,14,Uri.fromFile(file).toString(),file.name)
+    fun create(file:File,clock:TimerSnapshot=TimerScheduler.snapshot(context),name:String="Silent self-test",effects:Int=TimerEffectsNative.AUDIO):TimerRun=store().use{db->
+        val p=Preset(0,name,0,2,14,Uri.fromFile(file).toString(),file.name,effects)
         val id=db.savePreset(p)
         db.createRun(p.copy(id=id),clock.wall,clock.elapsed,clock.boot)
     }
@@ -230,6 +240,48 @@ private class ServiceRig(
     fun stopCurrent(){send(command("STOP"))}
     fun destroy(){onMain{context.stopService(command("STOP"))}}
     fun waitDestroyed(){await("Service destruction"){service==null}}
+    private val textChannel="temporal_text_selftest"
+    private val noticeActions=mutableListOf<PendingIntent>()
+    @Suppress("DEPRECATION")
+    fun mediaPause(){
+        onMain{
+            available()
+            val notice=notices.activeNotifications.firstOrNull{it.id==SERVICE_NOTICE}?.notification
+                ?:throw ServiceProbeSkipped("Media notification not visible")
+            val session=notice.extras.getParcelable<MediaSession.Token>(Notification.EXTRA_MEDIA_SESSION)
+                ?:error("Media notification has no session token")
+            MediaController(context,session).transportControls.pause()
+        }
+    }
+    fun postText(run:TimerRun):PendingIntent{
+        return onMain{
+            available()
+            if(!TimerNotifications.available(context,textChannel,"Timer notification self-tests"))
+                throw ServiceProbeSkipped("Silent test notifications unavailable")
+            val n=store().use{checkNotNull(it.notice(run.id))}
+            val notice=TimerNotifications.build(context,n,run,textChannel,SelfTestPlaybackAlarmReceiver::class.java,"$prefix/notice")
+            val action=checkNotNull(notice.actions?.singleOrNull()){"Missing Restart action"}
+            check(action.title.toString()=="Restart")
+            noticeActions.add(action.actionIntent)
+            notice.deleteIntent?.let{noticeActions.add(it)}
+            notices.notify(TEXT_NOTICE,notice)
+            check(store().use{it.markNotice(n,"posted")})
+            action.actionIntent
+        }.also{
+            await("Text notification posted"){notices.activeNotifications.any{it.id==TEXT_NOTICE}}
+        }
+    }
+    fun receiveNotice(intent:Intent){
+        if(PlaybackService.playing){record("PRIORITY_DENIED");return}
+        TimerNotifications.receiveAction(intent,{store()},{TimerScheduler.snapshot(context)},
+            {notices.cancel(TEXT_NOTICE)},{id->service?.stopMatchingRun(id)},{controller.arm(it)},::record)
+        record("NOTICE_ACTION_HANDLED")
+    }
+    fun successor(run:TimerRun):TimerRun{
+        await("Restart armed"){store().use{it.activeRuns().any{r->r.id!=run.id&&r.state=="armed"}}}
+        return store().use{it.activeRuns().single()}
+    }
+    fun textVisible()=notices.activeNotifications.any{it.id==TEXT_NOTICE}
     fun oldNotificationAction():PendingIntent?=onMain{
         notices.activeNotifications.firstOrNull{it.id==SERVICE_NOTICE}?.notification?.actions?.firstOrNull()?.actionIntent
     }
@@ -301,11 +353,11 @@ private class ServiceRig(
         check(service==null){"Service did not finish; isolated fixtures retained at ${dir.name}"}
         onMain{
             if(ServiceTestRegistry.current===this)ServiceTestRegistry.current=null
-            notices.cancel(SERVICE_NOTICE);notices.cancel(18320)
+            notices.cancel(SERVICE_NOTICE);notices.cancel(18320);notices.cancel(TEXT_NOTICE);noticeActions.forEach{it.cancel()}
         }
         val noticeDeadline=SystemClock.elapsedRealtime()+2000
-        while(notices.activeNotifications.any{it.id==SERVICE_NOTICE||it.id==18320}&&SystemClock.elapsedRealtime()<noticeDeadline)Thread.sleep(50)
-        check(notices.activeNotifications.none{it.id==SERVICE_NOTICE||it.id==18320}){"Test notification remained active"}
+        while(notices.activeNotifications.any{it.id==SERVICE_NOTICE||it.id==18320||it.id==TEXT_NOTICE}&&SystemClock.elapsedRealtime()<noticeDeadline)Thread.sleep(50)
+        check(notices.activeNotifications.none{it.id==SERVICE_NOTICE||it.id==18320||it.id==TEXT_NOTICE}){"Test notification remained active"}
         val retirementDeadline=SystemClock.elapsedRealtime()+6000
         while(events.count{it.startsWith("Playback ACQUIRE ")}!=events.count{it.startsWith("Playback RELEASE ")}&&
             SystemClock.elapsedRealtime()<retirementDeadline)Thread.sleep(50)
@@ -335,6 +387,39 @@ internal fun runServiceTests(context:Context,canceled:AtomicBoolean,focusOptIn:B
         passed("Rust production priority, session identity and terminal decisions","Installed JNI rejects an isolated claimant while production owns playback, rejects obsolete UUIDs and inactive sessions, and classifies terminal states")
     }catch(ex:Exception){failed("Rust production priority, session identity and terminal decisions",ex)}
     catch(ex:LinkageError){failed("Rust production priority, session identity and terminal decisions",ex)}
+    test("Notification controls: Android media Pause stops audio, Restart remains usable"){
+        val first=create(wav,effects=5)
+        start(first);awaitState(first,"playing")
+        val restart=postText(first)
+        mediaPause();awaitState(first,"stopped");waitDestroyed()
+        check(textVisible()&&store().use{it.notice(first.id)?.state}=="posted")
+        onMain{restart.send()}
+        val next=successor(first)
+        check(next.effects==first.effects&&next.uri==first.uri)
+        check(store().use{it.notice(first.id)?.state}=="consumed")
+        await("Text removed"){!textVisible()}
+        awaitState(next,"playing")
+        stopCurrent();awaitState(next,"stopped")
+        "Actual Android MediaController pause; text card remained; real Restart PendingIntent armed and delivered a new audio run"
+    }
+    test("Notification controls: Restart during playing stops only matching run"){
+        val first=create(wav,effects=5)
+        start(first);awaitState(first,"playing")
+        val restart=postText(first)
+        val pressed=SystemClock.elapsedRealtime()
+        onMain{restart.send()}
+        awaitState(first,"stopped")
+        val next=successor(first)
+        check(next.startElapsed>=pressed&&next.deadlineElapsed-next.startElapsed==TimeMath.millisCeil(first.durationNs))
+        await("Text removed"){!textVisible()}
+        awaitState(next,"playing")
+        val handled=events.count{it=="NOTICE_ACTION_HANDLED"}
+        onMain{restart.send()}
+        await("Duplicate action delivered"){events.count{it=="NOTICE_ACTION_HANDLED"}>handled}
+        check(state(next)=="playing"&&store().use{it.activeRuns()}.isEmpty())
+        stopCurrent();awaitState(next,"stopped")
+        "Real Restart PendingIntent stopped active audio; fresh countdown delivered; duplicate old action did not stop the successor"
+    }
     test("Production service: real alarm → WavPack → completed"){
         val r=create(wv)
         schedule(r)
