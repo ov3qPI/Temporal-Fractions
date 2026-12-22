@@ -130,7 +130,7 @@ private fun runSimulations(context: Context): List<TestResult> {
             TimerStore(context,path).use { db ->
                 val p=checkNotNull(db.preset(5))
                 val r=checkNotNull(db.getRun(9))
-                check(db.readableDatabase.version==2)
+                check(db.readableDatabase.version==3)
                 check(p==Preset(5,"Legacy",2,2,3,"content://legacy/audio","legacy.wv"))
                 check(r==TimerRun(9,5,"Legacy",2,2,3,3944621597292000L,"content://legacy/audio","legacy.wv",1000,500,3944622598L,3944622098L,10,7,"armed","Armed",1,708000))
                 check(db.activeRuns().single()==r)
@@ -139,6 +139,68 @@ private fun runSimulations(context: Context): List<TestResult> {
         } finally {
             check(context.deleteDatabase(path))
         }
+    }
+    test("Notification-only expiration and single manual restart") {
+        val r=store().use{it.createRun(Preset(0,"Text",0,2,14,"","",4),now.wall,now.elapsed,now.boot)}
+        controller.arm(r)
+        val armed=expectArmed(r.id)
+        now=now.copy(wall=armed.deadlineWall,elapsed=armed.deadlineElapsed)
+        check(controller.acceptAlarm(armed.id,armed.generation)!=null)
+        check(get(r.id).state=="completed")
+        val notice=store().use{checkNotNull(it.notice(r.id))}
+        check(notice.state=="pending")
+        now=now.copy(wall=now.wall+700,elapsed=now.elapsed+700)
+        val next=store().use{checkNotNull(it.restart(notice,now))}
+        check(next.effects==4&&next.startWall==now.wall&&next.deadlineElapsed==now.elapsed+TimeMath.millisCeil(r.durationNs))
+        check(store().use{it.restart(notice,now)}==null)
+        check(store().use{it.notices()}.isEmpty())
+        controller.arm(next)
+        check(active().single().id==next.id)
+        "Notification-only expiration completed without a playback state; duplicate restart rejected"
+    }
+    test("Combined automatic recurrence and obsolete notice dismissal") {
+        val r=store().use{it.createRun(Preset(0,"Combined",0,2,14,"silent","silent",15),now.wall,now.elapsed,now.boot)}
+        controller.arm(r)
+        val first=expectArmed(r.id)
+        now=now.copy(wall=first.deadlineWall+500,elapsed=first.deadlineElapsed+500)
+        check(controller.acceptAlarm(first.id,first.generation)!=null)
+        check(get(r.id).state=="fired")
+        val old=store().use{checkNotNull(it.notice(r.id))}
+        val next=active().single()
+        check(next.seriesId==r.id&&next.effects==15&&next.deadlineElapsed>now.elapsed)
+        val expected=TimerEffectsNative.next(first.deadlineWall,first.deadlineElapsed,now.wall,now.elapsed,0,r.durationNs,r.roundingNs,1)
+        check(next.deadlineElapsed==expected)
+        check(store().use{it.restart(old,now)}==null)
+        check(controller.acceptAlarm(first.id,first.generation)==null)
+        now=now.copy(wall=next.deadlineWall,elapsed=next.deadlineElapsed)
+        check(controller.acceptAlarm(next.id,next.generation)!=null)
+        check(!store().use{it.markNotice(old,"dismissed")})
+        val latest=store().use{checkNotNull(it.notice(r.id))}
+        check(latest.runId==next.id&&latest.state=="pending")
+        check(store().use{it.markNotice(latest,"dismissed")})
+        check(active().size==1)
+        controller.cancel(active().single())
+        check(active().isEmpty())
+        "Repeat successors atomic; stale notification cannot dismiss replacement; swipe does not stop repetition"
+    }
+    test("Automatic recurrence skips missed reboot and permission intervals") {
+        val r=store().use{it.createRun(Preset(0,"Repeat",0,2,14,"","",12),now.wall,now.elapsed,now.boot)}
+        controller.arm(r)
+        val first=expectArmed(r.id)
+        now=TimerSnapshot(first.deadlineWall+TimeMath.millisCeil(r.durationNs)*4,100,11)
+        controller.restore(fromBoot=true)
+        check(get(r.id).state=="missed"&&store().use{it.notices()}.isEmpty())
+        val next=active().single()
+        check(next.deadlineWall>now.wall&&next.seriesId==r.id)
+        permitted=false
+        now=now.copy(wall=next.deadlineWall,elapsed=next.deadlineElapsed)
+        controller.restore()
+        check(get(next.id).state=="missed")
+        check(active().single().state=="awaiting_permission")
+        permitted=true
+        controller.restore(permissionGranted=true)
+        check(active().single().state=="armed")
+        "No missed-effect backlog; future repeat survives permission loss and reboot"
     }
     test("Simulated forward/backward clock jumps and timezone change") {
         val first = create()

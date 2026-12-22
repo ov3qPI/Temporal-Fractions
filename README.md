@@ -70,7 +70,7 @@ If recovery fails, the transaction rolls back, the guard does not report complet
 
 ## Unified timer effects foundation
 
-See [the foundation checkpoint](docs/TIMER_EFFECTS.md). This source adds schema migration and native policy tests; notification and vibration delivery, restart and editor integration are not yet implemented. Existing timers continue using audio. The new tests and Android build remain unverified.
+See [the foundation checkpoint](docs/TIMER_EFFECTS.md). Unified timer effects now integrate the existing editor, countdown scheduler, silent textual notifications, manual restart, automatic repetition and a vibration pulse. Existing timers remain audio-only. New and existing tests and the Android build remain unverified at this checkpoint.
 
 ## Licensing
 

@@ -22,6 +22,7 @@ companion object {
     @Volatile var nowPlaying=""
         private set
     private var owner:PlaybackService?=null
+    internal fun stopRun(id:Long){owner?.let{if(!it.isolated&&it.currentRun==id)it.finish("Stopped")}}
     private val retiring=mutableListOf<WavPackStreamer>()
     private val reaper=Handler(Looper.getMainLooper())
     private fun retirePreparation(w:WavPackStreamer,log:(String)->Unit,reportRelease:Boolean){
@@ -169,7 +170,7 @@ override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int{
     }
     val runId=intent?.getLongExtra("run",-1L)?:-1L
     val r=if(action=="ALARM")openStore().use{it.getRun(runId)} else null
-    if(action=="ALARM"&&(r==null||r.state!="fired"||(active&&currentRun==runId))){
+    if(action=="ALARM"&&(r==null||r.state!="fired"||r.effects and TimerEffectsNative.AUDIO==0||(active&&currentRun==runId))){
         audit("ALARM_REJECTED run=$runId state=${r?.state}")
         if(!active)stopSelf()
         return START_NOT_STICKY

@@ -111,6 +111,19 @@ internal class TimerController(private val environment: TimerEnvironment) {
         return ok
     }
 
+    private fun expire(r:TimerRun,now:TimerSnapshot,bootRelation:Int,missed:String?=null):TimerRun?{
+        val next=if(r.effects and TimerEffectsNative.REPEAT!=0){
+            fun field(i:Int)=TimerEffectsNative.next(r.deadlineWall,r.deadlineElapsed,now.wall,now.elapsed,bootRelation,r.durationNs,r.roundingNs,i)
+            val wall=field(0);val elapsed=field(1);val rounding=field(2)
+            if(wall==Long.MIN_VALUE||elapsed<=now.elapsed||rounding !in 0L..999999L||now.boot<0)null else RepeatDeadline(wall,elapsed,rounding)
+        }else null
+        val expired=environment.openStore().use{it.expire(r,now,next,missed)}?:return null
+        if(missed!=null)environment.cancelAlarm(r)
+        expired.successor?.let{
+            try{arm(it)}catch(ex:Exception){environment.log("Timer ${it.id}: repeat scheduling deferred: ${ex.message}")}
+        }
+        return if(missed==null)expired.run else null
+    }
     private fun reconcile(r: TimerRun, event: Int, delivered: Long = -1,
         fromBoot: Boolean = false): TimerRun? {
         if (r.state !in recoverable) return null
@@ -133,7 +146,7 @@ internal class TimerController(private val environment: TimerEnvironment) {
             3L, 4L -> {
                 val why = if (decision == 3L) "Expired before reboot recovery; sound skipped"
                     else "Expired without exact-alarm permission; sound skipped"
-                transition(r, r.copy(state = "missed", detail = why))
+                expire(r,now,bootRelation,why)
             }
             2L, 5L -> {
                 val wall = evaluate(1)
@@ -160,7 +173,7 @@ internal class TimerController(private val environment: TimerEnvironment) {
                         detail = if (permissionMissing) "Awaiting exact-alarm permission" else "Alarm scheduling failed: ${ex.javaClass.simpleName}: ${ex.message}"))
                 }
             }
-            6L -> return environment.openStore().use { it.fire(r.id, delivered) }
+            6L -> return expire(r,now,bootRelation)
             else -> transition(r, r.copy(state = if (r.state == "awaiting_permission") r.state else "awaiting_clock",
                 detail = "Countdown decision failed; alarm withheld"))
         }
@@ -214,8 +227,10 @@ object TimerScheduler {
     fun remaining(c: Context, r: TimerRun): Long? = controller(c).remaining(r)
     fun cancel(c: Context, r: TimerRun) = controller(c).cancel(r)
     fun arm(c: Context, r: TimerRun): String = controller(c).arm(r)
-    fun restore(c: Context, fromBoot: Boolean = false, permissionGranted: Boolean = false) =
+    fun restore(c: Context, fromBoot: Boolean = false, permissionGranted: Boolean = false) {
         controller(c).restore(fromBoot, permissionGranted)
+        TimerNotifications.restore(c,fromBoot)
+    }
     fun acceptAlarm(c: Context, id: Long, generation: Long): TimerRun? =
         controller(c).acceptAlarm(id, generation)
 }
@@ -246,7 +261,7 @@ class TimerAlarmReceiver : BroadcastReceiver() {
         if (i.action != TimerScheduler.ACTION_FIRE) return
         dispatchTimerAlarm(i.getLongExtra("run", -1), i.getLongExtra("generation", -1),
             { id, generation -> TimerScheduler.acceptAlarm(c, id, generation) },
-            { run -> c.startForegroundService(Intent(c, PlaybackService::class.java).setAction("ALARM").putExtra("run", run.id)) },
+            { run -> deliverTimerEffects(c,run) },
             { run, ex ->
                 TimerStore(c).use { it.updateRun(run.id, "blocked", "Playback service could not start: ${ex.message}") }
                 Log.e("TemporalFractions", "Foreground start failed", ex)

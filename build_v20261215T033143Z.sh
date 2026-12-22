@@ -81,7 +81,7 @@ for item in "${NATIVE_SRCS[@]}"; do
     [[ -f "$VENDOR/src/$item.c" ]] || fail "Missing upstream source: $item.c"
     NATIVE_FILES+=("$VENDOR/src/$item.c")
 done
-for f in AndroidManifest.xml native/WavPackBridge_v20261104T222055Z.c native/countdown_reconciliation.rs native/countdown_jni.rs native/audio_policy.rs native/timer_effects.rs src/TimerEffectsNative.kt src/TemporalFractionsApplication_v20261215T033143Z.kt src/WavPackNative.java docs/LICENSE_CC0.txt docs/THIRD_PARTY_LICENSES.txt; do
+for f in AndroidManifest.xml native/WavPackBridge_v20261104T222055Z.c native/countdown_reconciliation.rs native/countdown_jni.rs native/audio_policy.rs native/timer_effects.rs src/TimerEffectsNative.kt src/TimerNotifications.kt src/TemporalFractionsApplication_v20261215T033143Z.kt src/WavPackNative.java docs/LICENSE_CC0.txt docs/THIRD_PARTY_LICENSES.txt; do
     [[ -s "$PROJECT/$f" ]] || fail "Missing source: $f"
 done
 [[ -d "$PROJECT/res" && -d "$PROJECT/src" ]] || fail "Incomplete source tree"
