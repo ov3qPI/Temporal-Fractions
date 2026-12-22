@@ -78,7 +78,7 @@ internal object TimerNotifications {
         }catch(ex:Exception){AudioDiagnostics.event(c,"Notification recovery failed: ${ex.message}")}
     }
     fun receive(c:Context,i:Intent)=receiveAction(i,{TimerStore(c)},{TimerScheduler.snapshot(c)},
-        {n->manager(c).cancel(tag(n),ID)},PlaybackService::stopRun,{TimerScheduler.arm(c,it)},
+        {n->manager(c).cancel(tag(n),ID)},{id->PlaybackService.stopRun(id)},{TimerScheduler.arm(c,it)},
         {AudioDiagnostics.event(c,it)})
     fun receiveAction(i:Intent,openStore:()->TimerStore,clock:()->TimerSnapshot,
         cancel:(TimerNotice)->Unit,stop:(Long)->Unit,arm:(TimerRun)->Unit,log:(String)->Unit){

@@ -254,6 +254,8 @@ private class ServiceRig(
         }
     }
     fun postText(run:TimerRun):PendingIntent{
+        if(!TimerScheduler.authorized(context))throw ServiceProbeSkipped("Exact-alarm permission unavailable")
+        if(TimerScheduler.bootCount(context)<0)throw ServiceProbeSkipped("Boot identity unavailable")
         return onMain{
             available()
             if(!TimerNotifications.available(context,textChannel,"Timer notification self-tests"))
@@ -401,6 +403,16 @@ internal fun runServiceTests(context:Context,canceled:AtomicBoolean,focusOptIn:B
         awaitState(next,"playing")
         stopCurrent();awaitState(next,"stopped")
         "Actual Android MediaController pause; text card remained; real Restart PendingIntent armed and delivered a new audio run"
+    }
+    test("Notification controls: foreground Stop action stops audio only"){
+        val first=create(wav,effects=5)
+        start(first);awaitState(first,"playing")
+        postText(first)
+        val stop=oldNotificationAction()?:throw ServiceProbeSkipped("Playback Stop PendingIntent not visible")
+        onMain{stop.send()}
+        awaitState(first,"stopped");waitDestroyed()
+        check(textVisible()&&store().use{it.notice(first.id)?.state}=="posted")
+        "Real current foreground notification Stop PendingIntent stopped audio while preserving the text card"
     }
     test("Notification controls: Restart during playing stops only matching run"){
         val first=create(wav,effects=5)
