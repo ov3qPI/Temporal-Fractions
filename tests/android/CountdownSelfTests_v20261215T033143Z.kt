@@ -101,6 +101,45 @@ private fun runSimulations(context: Context): List<TestResult> {
     } catch (ex: Exception) { failed("Fixed-duration arithmetic and local timestamps", ex) }
     catch (ex: LinkageError) { failed("Fixed-duration arithmetic and local timestamps", ex) }
 
+    test("Timer effects: installed JNI and immutable snapshot") {
+        for (mask in -16..31) check(TimerEffectsNative.valid(mask)==(mask in 1..7 || mask in 12..15))
+        val first=create()
+        check(first.effects==TimerEffectsNative.AUDIO)
+        store().use { db ->
+            val p=checkNotNull(db.preset(first.presetId))
+            db.savePreset(p.copy(effects=15))
+            check(db.preset(p.id)?.effects==15)
+            check(db.getRun(first.id)?.effects==TimerEffectsNative.AUDIO)
+            val combined=db.createRun(p.copy(effects=15),now.wall,now.elapsed,now.boot)
+            check(db.getRun(combined.id)?.effects==15)
+            check(combined.roundingNs==(1000000L-combined.durationNs%1000000L)%1000000L)
+        }
+        check(TimerEffectsNative.next(20000,10000,90000,10500,0,2000000000,0,0)==91500L)
+        check(TimerEffectsNative.next(20000,10000,90000,10500,2,2000000000,0,0)==Long.MIN_VALUE)
+        "All effect combinations validated; persisted snapshot independent of preset edits; installed native repeat calculation checked"
+    }
+    test("Timer effects: version-one SQLite migration") {
+        val path=File(context.cacheDir,"tf_migration_${UUID.randomUUID()}.sqlite").absolutePath
+        try {
+            android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(path,null).use { db ->
+                db.execSQL("CREATE TABLE presets(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,period INTEGER NOT NULL,radix INTEGER NOT NULL,level INTEGER NOT NULL,uri TEXT NOT NULL,file TEXT NOT NULL)");db.execSQL("CREATE TABLE runs(id INTEGER PRIMARY KEY AUTOINCREMENT,preset_id INTEGER NOT NULL,name TEXT NOT NULL,period INTEGER NOT NULL,radix INTEGER NOT NULL,level INTEGER NOT NULL,duration_ns INTEGER NOT NULL,uri TEXT NOT NULL,file TEXT NOT NULL,start_wall INTEGER NOT NULL,start_elapsed INTEGER NOT NULL,deadline_wall INTEGER NOT NULL,deadline_elapsed INTEGER NOT NULL,boot_count INTEGER NOT NULL,generation INTEGER NOT NULL DEFAULT 1,state TEXT NOT NULL,detail TEXT NOT NULL DEFAULT '')")
+                db.execSQL("INSERT INTO presets VALUES(5,'Legacy',2,2,3,'content://legacy/audio','legacy.wv')")
+                db.execSQL("INSERT INTO runs VALUES(9,5,'Legacy',2,2,3,3944621597292000,'content://legacy/audio','legacy.wv',1000,500,3944622598,3944622098,10,7,'armed','Armed')")
+                db.version=1
+            }
+            TimerStore(context,path).use { db ->
+                val p=checkNotNull(db.preset(5))
+                val r=checkNotNull(db.getRun(9))
+                check(db.readableDatabase.version==2)
+                check(p==Preset(5,"Legacy",2,2,3,"content://legacy/audio","legacy.wv"))
+                check(r==TimerRun(9,5,"Legacy",2,2,3,3944621597292000L,"content://legacy/audio","legacy.wv",1000,500,3944622598L,3944622098L,10,7,"armed","Armed",1,708000))
+                check(db.activeRuns().single()==r)
+            }
+            "Actual version-one SQLite file migrated in place; legacy row values and identities preserved"
+        } finally {
+            check(context.deleteDatabase(path))
+        }
+    }
     test("Simulated forward/backward clock jumps and timezone change") {
         val first = create()
         controller.arm(first)

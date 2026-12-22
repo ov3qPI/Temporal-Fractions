@@ -81,10 +81,15 @@ for item in "${NATIVE_SRCS[@]}"; do
     [[ -f "$VENDOR/src/$item.c" ]] || fail "Missing upstream source: $item.c"
     NATIVE_FILES+=("$VENDOR/src/$item.c")
 done
-for f in AndroidManifest.xml native/WavPackBridge_v20261104T222055Z.c native/countdown_reconciliation.rs native/countdown_jni.rs native/audio_policy.rs src/TemporalFractionsApplication_v20261215T033143Z.kt src/WavPackNative.java docs/LICENSE_CC0.txt docs/THIRD_PARTY_LICENSES.txt; do
+for f in AndroidManifest.xml native/WavPackBridge_v20261104T222055Z.c native/countdown_reconciliation.rs native/countdown_jni.rs native/audio_policy.rs native/timer_effects.rs src/TimerEffectsNative.kt src/TemporalFractionsApplication_v20261215T033143Z.kt src/WavPackNative.java docs/LICENSE_CC0.txt docs/THIRD_PARTY_LICENSES.txt; do
     [[ -s "$PROJECT/$f" ]] || fail "Missing source: $f"
 done
 [[ -d "$PROJECT/res" && -d "$PROJECT/src" ]] || fail "Incomplete source tree"
+if [[ "$MODE" == focused || "$MODE" == full ]]; then
+    for f in tests/countdown_reconciliation_tests.rs tests/countdown_jni_tests.rs tests/audio_policy_tests.rs tests/timer_effects_tests.rs; do
+        [[ -s "$PROJECT/$f" ]] || fail "Missing preflight test source: $f"
+    done
+fi
 if [[ "$MODE" != release ]]; then
     [[ -s "$PROJECT/tests/android/CountdownSelfTests_v20261215T033143Z.kt" && -s "$PROJECT/tests/android/AudioSelfTests_v20261214T230130Z.kt" && -s "$PROJECT/tests/android/ServiceSelfTests_v20261215T033143Z.kt" && -s "$PROJECT/tests/android/AudioFixtures_v20261214T210000Z.kt" && -s "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" ]] || fail "Development self-test inputs missing"
 fi
@@ -137,6 +142,8 @@ case "$MODE" in
         "$WORK/countdown_jni_tests"
         strict_stage audio-policy-test-compile rustc --edition=2021 --test "$PROJECT/tests/audio_policy_tests.rs" -o "$WORK/audio_policy_tests"
         "$WORK/audio_policy_tests"
+        strict_stage timer-effects-test-compile rustc --edition=2021 --test "$PROJECT/tests/timer_effects_tests.rs" -o "$WORK/timer_effects_tests"
+        "$WORK/timer_effects_tests"
         strict_stage math-test-compile "${KOTLINC[@]}" "$PROJECT/src/TimeMath_v20261104T222055Z.kt" "$PROJECT/tests/FractionMathTest_v20261104T222055Z.kt" -include-runtime -d "$WORK/math-test.jar"
         java -cp "$WORK/math-test.jar" "$ID.FractionMathTest"
         printf "Tests passed: %s (all currently available automated suites)\n" "$MODE" ;;

@@ -68,6 +68,10 @@ Existing-app update: only the abandoned playback recovery audit finding. The man
 
 If recovery fails, the transaction rolls back, the guard does not report completion, and Application startup fails closed rather than letting abandoned fired records reach playback. This can prevent app startup if persistent storage is unavailable until the underlying problem is resolved; no database reset or data deletion is attempted. The approach depends on all playback and alarm components remaining in the same application process. Recovery occurs on the next process start, not while a terminated process is absent. In-app tests verify startup registration, three simulated process-loss intervals, preservation of countdowns and terminal records, idempotence, actual SQLite rollback/retry, real service rejection of recovered stale commands and ordinary controller restore during live silent playback. No actual OS process termination, reboot or user timer disruption is attempted. The new source revision has not yet been compiled, signed or run on Android.
 
+## Unified timer effects foundation
+
+See [the foundation checkpoint](docs/TIMER_EFFECTS.md). This source adds schema migration and native policy tests; notification and vibration delivery, restart and editor integration are not yet implemented. Existing timers continue using audio. The new tests and Android build remain unverified.
+
 ## Licensing
 
 Original Temporal Fractions source, Android resources, scripts, and documentation are dedicated under **CC0 1.0 Universal**; see [LICENSE](LICENSE) and [the CC0 legal code](https://creativecommons.org/publicdomain/zero/1.0/legalcode).
